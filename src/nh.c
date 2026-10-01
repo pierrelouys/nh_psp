@@ -53,17 +53,6 @@ static int load_thumb_url(Gallery *g, const char *url){
     free(data); return ok;
 }
 
-static int load_thumb_ext(Gallery *g, const char *ext){
-    char url[256];
-    if(!g || g->media_id<=0 || !ext || !*ext) return 0;
-    snprintf(url,sizeof(url),"https://t.nhentai.net/galleries/%d/thumb.%s",g->media_id,ext);
-    if(load_thumb_url(g,url)){
-        snprintf(g->thumb_url,sizeof(g->thumb_url),"%s",url);
-        return 1;
-    }
-    return 0;
-}
-
 static int load_thumb_exact(Gallery *g){
     if(!g || !g->thumb_url[0]) return 0;
     if(load_thumb_url(g,g->thumb_url)) return 1;
@@ -127,7 +116,9 @@ static int get_page_url(const GalleryInfo*info,int page,const char*ext,unsigned 
 }
 
 int nh_download_page_thumb_memory(const GalleryInfo *info,int page,unsigned char **data,size_t *len){
-    if(data)*data=NULL;if(len)*len=0;if(!info||page<0||page>=info->num_pages)return 0;
+    if(data) *data = NULL;
+    if(len) *len = 0;
+    if(!info || page < 0 || page >= info->num_pages) return 0;
     const char *ext=info->page_exts[page];
     if(!ext[0]){seterr("Gallery metadata has no image extension for this page.");nh_log_page_step(info,page,"thumbnail-metadata-failure","pages[].path has no usable extension");return 0;}
     char url[256];long status=0;snprintf(url,sizeof(url),"https://t.nhentai.net/galleries/%d/%dt.%s",info->media_id,page+1,ext);
@@ -138,8 +129,9 @@ int nh_download_page_thumb_memory(const GalleryInfo *info,int page,unsigned char
 }
 
 int nh_download_page_memory(const GalleryInfo*info,int page,unsigned char**data,size_t*len){
-    if(data)*data=NULL;if(len)*len=0;
-    if(!info||page<0||page>=info->num_pages)return 0;
+    if(data) *data = NULL;
+    if(len) *len = 0;
+    if(!info || page < 0 || page >= info->num_pages) return 0;
     const char *ext=info->page_exts[page];
     if(!ext[0]){
         seterr("Gallery metadata has no image extension for this page.");
@@ -150,7 +142,9 @@ int nh_download_page_memory(const GalleryInfo*info,int page,unsigned char**data,
 }
 
 int nh_download_cover_memory(const GalleryInfo *info,unsigned char **data,size_t *len){
-    if(data)*data=NULL;if(len)*len=0;if(!info||info->media_id<=0)return 0;
+    if(data) *data = NULL;
+    if(len) *len = 0;
+    if(!info || info->media_id <= 0) return 0;
     const char *ext=info->cover_ext;
     if(!ext[0]){
         seterr("Gallery metadata has no cover image extension.");

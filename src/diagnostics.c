@@ -204,7 +204,7 @@ static int test_direct_image(void) {
     ui_message("DIRECT IMAGE", "DOWNLOADING PAGE 1...\n\nUses the media_id and page type returned by the API.\nTLS verification remains ON.");
     if (!nh_download_page(&info, 0, 0)) {
         char msg[700];
-        snprintf(msg, sizeof(msg), "FAILED\n\nGALLERY ID: 336479\nMEDIA ID: %d\nPAGE TYPE: %c\n\n%s\n\nTRACE: ms0:/PSP/GAME/NHPSP/cache/curl-trace.log\n\nTriangle = back",
+        snprintf(msg, sizeof(msg), "FAILED\n\nGALLERY ID: 336479\nMEDIA ID: %d\nPAGE TYPE: %s\n\n%s\n\nTRACE: ms0:/PSP/GAME/NHPSP/cache/curl-trace.log\n\nTriangle = back",
                  info.media_id, info.page_exts[0][0] ? info.page_exts[0] : "?", nh_last_error());
         ui_message("DIRECT IMAGE", msg);
         ui_wait_exit();
