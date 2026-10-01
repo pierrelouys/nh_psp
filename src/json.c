@@ -173,16 +173,27 @@ static const char *image_ext_local(char t) {
 }
 
 static int parse_image_type_at(const char *object, const char *end, char *out_type) {
-    /* The image object itself is authoritative: {"t":"w","w":...,"h":...}.
-       Do not default a missing/failed parse to JPG; an unknown type must remain
-       unknown so the downloader can exercise its real fallbacks. */
-    const char *p=find_key_value(object,end,"t");
-    if(!p || p>=end || *p!='"') return 0;
-    ++p;
-    if(p<end && (*p=='j'||*p=='p'||*p=='g'||*p=='w'||*p=='b')) {
-        *out_type=*p;
-        return 1;
+    /* The API already gives us the real filenames.  Use the extension from
+       the image path instead of maintaining a separate type mapping. */
+    char path[256];
+    if(json_string_range(object,end,"path",path,sizeof(path))) {
+        char t=url_extension_type(path);
+        if(t) {
+            *out_type=t;
+            return 1;
+        }
     }
+
+    /* Keep thumbnail as a fallback for response shapes that only expose the
+       thumbnail filename. Its extension identifies the same image format. */
+    if(json_string_range(object,end,"thumbnail",path,sizeof(path))) {
+        char t=url_extension_type(path);
+        if(t) {
+            *out_type=t;
+            return 1;
+        }
+    }
+
     return 0;
 }
 
@@ -306,8 +317,10 @@ int json_parse_gallery(const char *json, GalleryInfo *info) {
     if (!info->title[0]) json_string_range(json, end, "english_title", info->title, sizeof(info->title));
 
     /*
-     * Parse image metadata from the actual images object. The API's image
-     * type is authoritative: j=jpg, p=png, g=gif, w=webp, b=bmp.
+     * Parse image metadata from the gallery response. Depending on the API
+     * response shape, page types are either in images.pages[].t or in the
+     * page object's path (pages[].path). In both cases the API value is
+     * authoritative: j=jpg, p=png, g=gif, w=webp, b=bmp.
      */
     const char *images_key=find_key(json,end,"images");
     const char *images=images_key ? find_key_value(images_key,end,"images") : NULL;
@@ -342,6 +355,33 @@ int json_parse_gallery(const char *json, GalleryInfo *info) {
         }
         if(!info->cover_type && info->page_types[0])
             info->cover_type=info->page_types[0];
+    }
+
+    /* Some /api/v2/gallery responses (including the response currently
+       returned by nhentai.net) expose the pages array at the top level:
+         "pages":[{"number":1,"path":"galleries/.../1.png",...}, ...]
+       If the images.pages form above was absent, derive each page type from
+       that API-provided path.  Never turn a missing type into JPG here. */
+    if(!info->page_types[0]){
+        const char *pages=find_key_value(json,end,"pages");
+        if(pages && *pages=='['){
+            const char *p=pages+1;
+            int i=0;
+            while(p<end && i<(int)sizeof(info->page_types)-1){
+                while(p<end && *p!='{' && *p!=']') ++p;
+                if(p>=end || *p==']') break;
+                const char *e=object_end(p,end);
+                if(!e) break;
+                char t=0;
+                if(parse_image_type_at(p,e,&t) && t) info->page_types[i++]=t;
+                else info->page_types[i++]='?';
+                p=e;
+            }
+            info->page_types[i]=0;
+            if(info->num_pages<=0) info->num_pages=i;
+            if(!info->cover_type && info->page_types[0])
+                info->cover_type=info->page_types[0];
+        }
     }
 
     if(info->num_pages<=0) return 0;
