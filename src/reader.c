@@ -46,14 +46,14 @@ static int load_decoded_page_thumb(const GalleryInfo *info,int page,uint32_t **p
     unsigned char *data=NULL;size_t len=0;
     if(!nh_download_page_thumb_memory(info,page,&data,&len))return 0;
     int ok=image_load_memory(data,len,pix,w,h,0,0);
-    if(!ok){char d[220];snprintf(d,sizeof(d),"HTTP succeeded; %s",image_last_error());nh_log_page_error(info,page,"thumbnail-decode",d);}
+    if(!ok){ char detail[256]; unsigned char b[12]={0}; size_t n=len<sizeof(b)?len:sizeof(b); memcpy(b,data,n); snprintf(detail,sizeof(detail),"HTTP succeeded; %s; bytes=%lu; head=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",image_last_error(),(unsigned long)len,b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11]); nh_log_page_error(info,page,"thumbnail-decode",detail); }
     free(data);return ok;
 }
 static int load_decoded_page_full(const GalleryInfo *info,int page,uint32_t **pix,int *w,int *h){
     unsigned char *data=NULL;size_t len=0;
     if(!nh_download_page_memory(info,page,&data,&len))return 0;
     int ok=image_load_memory(data,len,pix,w,h,0,0);
-    if(!ok){char d[220];snprintf(d,sizeof(d),"HTTP succeeded; %s",image_last_error());nh_log_page_error(info,page,"full-decode",d);}
+    if(!ok){ char detail[256]; unsigned char b[12]={0}; size_t n=len<sizeof(b)?len:sizeof(b); memcpy(b,data,n); snprintf(detail,sizeof(detail),"HTTP succeeded; %s; bytes=%lu; head=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",image_last_error(),(unsigned long)len,b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11]); nh_log_page_error(info,page,"full-decode",detail); }
     free(data);return ok;
 }
 
@@ -86,7 +86,7 @@ int reader_run(const Gallery *g){
         uint32_t *pix=NULL;int iw=0,ih=0;
         ui_message(info.title[0]?info.title:"Gallery","Loading thumbnail...");
         if(!load_decoded_page_thumb(&info,page,&pix,&iw,&ih)){
-            char msg[300];snprintf(msg,sizeof(msg),"Page %d/%d thumbnail failed.\n%s\n\nDetails: errors.log",page+1,info.num_pages,nh_last_error());ui_message("Image error",msg);ui_wait_exit();return 0;
+            char msg[480];snprintf(msg,sizeof(msg),"Page %d/%d thumbnail failed.\n\n%s\n\nDetails: errors.log\n\nPress X to continue.",page+1,info.num_pages,image_last_error());ui_message("Image error",msg);ui_wait_x();return 0;
         }
         for(;;){
             draw_reader(pix,iw,ih,page,info.num_pages,zoom,panx,pany,full,diagnostics);
@@ -105,12 +105,14 @@ int reader_run(const Gallery *g){
                             /* A successful full endpoint must still be larger than the thumbnail.
                                Do not silently replace the viewer with the same thumbnail. */
                             image_free(fullpix);
-                            ui_message("Full image", "Full-size image was not larger than the thumbnail.\n\nPress X to continue.");
-                        ui_wait_cross();
+                            ui_message("Full image", "Full-size image was not larger than the thumbnail.\n\nCheck errors.log for the attempted formats.");
+                        ui_wait_buttons_released();
                         }
                     } else {
-                        char msg[360];snprintf(msg,sizeof(msg),"Full-size image could not be displayed.\n\n%s\n\nPress X to continue.",image_last_error());ui_message("Full image",msg);
-                        ui_wait_cross();
+                        char msg[480];
+                        snprintf(msg,sizeof(msg),"Full-size image failed.\n\n%s\n\nSee errors.log for the URL and byte count.\n\nPress X to continue.",image_last_error());
+                        ui_message("Full image error",msg);
+                        ui_wait_x();
                     }
                 }
             }

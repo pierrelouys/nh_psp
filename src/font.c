@@ -7,7 +7,7 @@
 #define FONT_TEXT_MAX 192
 
 typedef struct {
-    int x, y, w, h, scale, scroll_px, wrap, gap_px;
+    int x, y, w, scale, scroll_px, wrap, gap_px;
     uint32_t color;
     char text[FONT_TEXT_MAX];
 } FontCmd;
@@ -84,20 +84,14 @@ void font_shutdown(void) {
 void font_draw_box(int x,int y,int w,int scale,const char *s,uint32_t color,int scroll_px){
     if(!s||!*s||!g_font_ready||w<=0||g_queue_count>=FONT_QUEUE_MAX)return;
     FontCmd *c=&g_queue[g_queue_count++];
-    c->x=x;c->y=y;c->w=w;c->h=0;c->scale=scale<1?1:scale;c->scroll_px=scroll_px<0?0:scroll_px;c->wrap=0;c->gap_px=0;c->color=color;
+    c->x=x;c->y=y;c->w=w;c->scale=scale<1?1:scale;c->scroll_px=scroll_px<0?0:scroll_px;c->wrap=0;c->gap_px=0;c->color=color;
     strncpy(c->text,s,FONT_TEXT_MAX-1);c->text[FONT_TEXT_MAX-1]=0;
 }
 void font_draw(int x,int y,int scale,const char *s,uint32_t color){font_draw_box(x,y,SCREEN_W-x,scale,s,color,0);}
-void font_draw_box_column(int x,int y,int w,int h,int scale,const char *s,uint32_t color){
-    if(!s||!*s||!g_font_ready||w<=0||h<=0||g_queue_count>=FONT_QUEUE_MAX)return;
-    FontCmd *c=&g_queue[g_queue_count++];
-    c->x=x;c->y=y;c->w=w;c->h=h;c->scale=scale<1?1:scale;c->scroll_px=0;c->wrap=2;c->gap_px=0;c->color=color;
-    strncpy(c->text,s,FONT_TEXT_MAX-1);c->text[FONT_TEXT_MAX-1]=0;
-}
 void font_draw_box_wrap(int x,int y,int w,int scale,const char *s,uint32_t color,int scroll_px,int gap_px){
     if(!s||!*s||!g_font_ready||w<=0||g_queue_count>=FONT_QUEUE_MAX)return;
     FontCmd *c=&g_queue[g_queue_count++];
-    c->x=x;c->y=y;c->w=w;c->h=0;c->scale=scale<1?1:scale;c->scroll_px=scroll_px<0?0:scroll_px;c->wrap=1;c->gap_px=gap_px<4?4:gap_px;c->color=color;
+    c->x=x;c->y=y;c->w=w;c->scale=scale<1?1:scale;c->scroll_px=scroll_px<0?0:scroll_px;c->wrap=1;c->gap_px=gap_px<4?4:gap_px;c->color=color;
     strncpy(c->text,s,FONT_TEXT_MAX-1);c->text[FONT_TEXT_MAX-1]=0;
 }
 static void font_metrics(intraFont *font, int scale, int *ascent, int *descent, int *line_height) {
@@ -146,11 +140,7 @@ static void draw_cmd(const FontCmd *c){
     int kind=text_kind(c->text);intraFont *font=load_font(kind);if(!font)font=g_latin;if(!font)return;
     intraFontSetStyle(font,(float)c->scale,c->color,0,0.0f,INTRAFONT_ALIGN_LEFT|INTRAFONT_STRING_UTF8);
     int a=0,d=0,lh=0; font_metrics(font,c->scale,&a,&d,&lh);
-    sceGuScissor(c->x, c->y, c->x+c->w, c->y+(c->wrap==2?c->h:lh));
-    if(c->wrap==2){
-        intraFontPrintColumn(font,(float)c->x,(float)(c->y+a),(float)c->w,c->text);
-        return;
-    }
+    sceGuScissor(c->x, c->y, c->x+c->w, c->y+lh);
     int total=(int)(intraFontMeasureText(font,c->text)+0.5f);
     if(c->wrap && total>c->w){
         int cycle=total+c->gap_px;

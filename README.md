@@ -4,7 +4,7 @@ Standalone PSP manga reader using nHentai API, native PSP networking, WebP VP8 d
 
 ## Current image behavior
 
-For every page the app reads the image type from the gallery API: `images.pages[].t` when present, or the extension of `pages[].path` in responses that expose the page list at the top level. The requested extension is tried first. If that request fails, the app falls back to JPG and then WebP. Fallbacks are intentionally retained.
+For every page the app reads the concrete filename/path supplied by the gallery API and extracts its extension. That extension is used only to construct the corresponding thumbnail/full-size URL; no image format is guessed or probed. Once bytes arrive, the image decoder is selected from the actual file signature, not from the URL extension.
 
 The reader initially displays the page thumbnail. Press **Square** to request the full-size page. When the full-size image is successfully decoded and is larger than the thumbnail, it immediately replaces the thumbnail and enters **100% zoom**.
 
@@ -12,4 +12,4 @@ The reader initially displays the page thumbnail. Press **Square** to request th
 
 ## Build
 
-The GitHub Actions workflow installs PSPDEV dependencies and builds the EBOOT.
+The GitHub Actions workflow installs PSPDEV dependencies and builds the EBOOT. The workflow artifact contains only `EBOOT.PBP`.
