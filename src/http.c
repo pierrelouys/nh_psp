@@ -238,9 +238,9 @@ int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes,
         info->http_status = code;
         info->os_errno = os_errno;
         info->total_seconds = total;
-        if (primary) strncpy(info->primary_ip, primary, sizeof(info->primary_ip)-1);
-        if (local) strncpy(info->local_ip, local, sizeof(info->local_ip)-1);
-        if (errbuf[0]) strncpy(info->error, errbuf, sizeof(info->error)-1);
+        if (primary) snprintf(info->primary_ip, sizeof(info->primary_ip), "%s", primary);
+        if (local) snprintf(info->local_ip, sizeof(info->local_ip), "%s", local);
+        if (errbuf[0]) snprintf(info->error, sizeof(info->error), "%s", errbuf);
     }
 
     if (trace) fclose(trace);

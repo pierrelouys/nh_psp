@@ -6,6 +6,7 @@ static uint32_t g_last_buttons;
 static size_t fb_bytes(void){return(size_t)FB_W*(size_t)SCREEN_H*sizeof(uint32_t);}
 static uint32_t *framebuffer(void){return g_draw_fb;}
 static unsigned int now_ms(void){return (unsigned int)(sceKernelGetSystemTimeLow()/1000u);}
+static void draw_status_overlay(void);
 
 int ui_init(void){
     sceDisplaySetMode(0,SCREEN_W,SCREEN_H);sceGuInit();

@@ -288,7 +288,9 @@ static int parse_gallery_object(const char *begin, const char *end, Gallery *g) 
     if(g->thumb_url[0] && strncmp(g->thumb_url,"http://",7)!=0 && strncmp(g->thumb_url,"https://",8)!=0) {
         char path[sizeof(g->thumb_url)];
         snprintf(path,sizeof(path),"%s",g->thumb_url);
-        snprintf(g->thumb_url,sizeof(g->thumb_url),"https://t.nhentai.net/%s",path[0]=='/'?path+1:path);
+        snprintf(g->thumb_url,sizeof(g->thumb_url),"https://t.nhentai.net/%.*s",
+                 (int)(sizeof(g->thumb_url)-1-strlen("https://t.nhentai.net/")),
+                 path[0]=='/'?path+1:path);
     }
 
     return g->id>0 && g->media_id>0;

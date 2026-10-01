@@ -128,7 +128,8 @@ int font_ascent(int scale){ intraFont *f=load_font(0); int a,d,h; font_metrics(f
 int font_width(int scale,const char *s){
     if(!s||!*s||!g_font_ready)return 0;
     intraFont *font=load_font(text_kind(s));
-    if(!font)font=g_latin;if(!font)return 0;
+    if(!font) font=g_latin;
+    if(!font) return 0;
     intraFontSetStyle(font,(float)scale,0xFFFFFFFF,0,0.0f,INTRAFONT_ALIGN_LEFT|INTRAFONT_STRING_UTF8);
     return (int)(intraFontMeasureText(font,s)+0.5f);
 }
