@@ -54,20 +54,22 @@ static uint32_t *load_png_mem(const unsigned char *data,size_t len,int*outw,int*
 
 
 static uint32_t *load_webp_mem(const unsigned char *data,size_t len,int*outw,int*outh,int max_w,int max_h){
-    int w=0,h=0,lossless=0,alpha=0;
     if(len<16 || memcmp(data,"RIFF",4)!=0 || memcmp(data+8,"WEBP",4)!=0){image_err("webp header not recognized");return NULL;}
-    if(!twp_get_info_from_memory((void*)data,(int)len,&w,&h,&lossless,&alpha)){image_err("webp info parser rejected the file");return NULL;}
-    if(lossless){image_err("webp is lossless; decoder path only supports lossy VP8");return NULL;}
-    if(w<=0||h<=0){image_err("webp reported invalid dimensions");return NULL;}
-    if((unsigned long long)w*(unsigned long long)h>2400000ULL){image_err("webp exceeds 2.4 megapixel decode budget");return NULL;}
+    if(len<21 || memcmp(data+12,"VP8 ",4)!=0){image_err("webp is not a lossy VP8 image");return NULL;}
 
-    int dw=w,dh=h;
-    /* tiny-webp allocates the decoded RGBA buffer. Reuse that buffer as the
-       final PSP pixel buffer instead of allocating another full-size image. */
-    unsigned char *rgba=twp_read_from_memory((void*)data,(int)len,&dw,&dh,twp_FORMAT_RGBA,twp_FLAG_SKIP_LOOP_FILTER);
+    int ww=0,hh=0,lossless=0,alpha=0;
+    if(!twp_get_info_from_memory((void*)data,(int)len,&ww,&hh,&lossless,&alpha)){
+        image_err("webp info parser rejected the file");return NULL;
+    }
+    if(lossless){image_err("webp is lossless; decoder path only supports lossy VP8");return NULL;}
+
+    int dw=ww,dh=hh;
+    /* This is the decoder call used by the previously working full-size path:
+       do not skip the WebP loop filter. */
+    unsigned char *rgba=twp_read_from_memory((void*)data,(int)len,&dw,&dh,twp_FORMAT_RGBA,0);
     if(!rgba){
         unsigned long free_ram=(unsigned long)sceKernelTotalFreeMemSize();
-        char e[160];snprintf(e,sizeof(e),"webp VP8 decode failed (%dx%d, %lu KB free)",w,h,free_ram/1024UL);
+        char e[160];snprintf(e,sizeof(e),"webp VP8 decode failed (%dx%d, %lu KB free)",ww,hh,free_ram/1024UL);
         image_err(e);return NULL;
     }
 
@@ -76,7 +78,11 @@ static uint32_t *load_webp_mem(const unsigned char *data,size_t len,int*outw,int
     while(((unsigned long long)dw*dh)/((unsigned long long)step*step)>2400000ULL&&step<8)step*=2;
     int rw=dw/step;if(rw<1)rw=1;int rh=dh/step;if(rh<1)rh=1;
 
-    uint32_t *out=(uint32_t*)rgba;
+    /* Keep the decoder buffer intact and copy into a separate final buffer.
+       The previous revisions did this, and it avoids overlapping reads/writes
+       when a full-size image needs downsampling. */
+    uint32_t *out=(uint32_t*)malloc((size_t)rw*(size_t)rh*4);
+    if(!out){free(rgba);image_err("not enough memory for decoded WebP output");return NULL;}
     for(int y=0;y<rh;y++){
         int sy=y*step;if(sy>=dh)sy=dh-1;
         for(int x=0;x<rw;x++){
@@ -85,6 +91,7 @@ static uint32_t *load_webp_mem(const unsigned char *data,size_t len,int*outw,int
             out[(size_t)y*(size_t)rw+x]=((uint32_t)q[3]<<24)|((uint32_t)q[2]<<16)|((uint32_t)q[1]<<8)|q[0];
         }
     }
+    free(rgba);
     *outw=rw;*outh=rh;image_err("ok");return out;
 }
 
