@@ -52,7 +52,8 @@ int ui_init(void);
 void ui_shutdown(void);
 void ui_message(const char *title, const char *message);
 int ui_error_choice(const char *message);
-void ui_home(const Gallery *g, int count, int selected, int page);
+int ui_main_menu(void);
+void ui_home(const Gallery *g, int count, int selected, int page, const char *title);
 int ui_gallery_number(int initial);
 void ui_wait_buttons_released(void);
 int ui_poll(void);
@@ -102,6 +103,7 @@ void nh_log_page_error(const GalleryInfo *info, int page, const char *stage, con
 void nh_log_page_step(const GalleryInfo *info, int page, const char *stage, const char *detail);
 
 int nh_fetch_latest(int page, Gallery *out, int max);
+int nh_fetch_popular(int page, Gallery *out, int max);
 int nh_fetch_gallery(int id, GalleryInfo *info);
 int nh_download_thumb(const Gallery *g, int slot);
 int nh_download_page_memory(const GalleryInfo *info, int page, unsigned char **data, size_t *len);

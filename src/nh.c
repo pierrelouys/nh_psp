@@ -60,32 +60,42 @@ static int load_thumb_exact(Gallery *g){
 }
 
 
-int nh_fetch_latest(int page,Gallery*out,int max){
+static int nh_fetch_list(const char *url, const char *label, Gallery *out, int max){
     if(!out||max<=0)return 0;
     memset(out,0,(size_t)max*sizeof(*out));
-    char url[256];snprintf(url,sizeof(url),"https://nhentai.net/api/v2/galleries?page=%d&per_page=%d",page,max);
     unsigned char*json=NULL;size_t json_len=0;long status=0;
     if(!http_get_to_memory(url,&json,&json_len,1024*1024,&status)){
-        snprintf(g_err,sizeof(g_err),"Latest API request failed: %.220s",nh_last_error());return 0;
+        snprintf(g_err,sizeof(g_err),"%s request failed: %.220s",label?label:"Gallery list",nh_last_error());
+        return 0;
     }
     char*tmp=(char*)malloc(json_len+1);
-    if(!tmp){free(json);seterr("Not enough RAM for API response.");return 0;}
+    if(!tmp){free(json);seterr("Not enough RAM for gallery list response.");return 0;}
     memcpy(tmp,json,json_len);tmp[json_len]=0;free(json);
     int count=json_parse_gallery_list(tmp,out,max);free(tmp);
-    if(count<=0){seterr("API response did not contain galleries.");return 0;}
-
+    if(count<=0){seterr("Gallery list response did not contain galleries.");return 0;}
     for(int i=0;i<count;i++){
-        /* The API supplies the thumbnail type. Request exactly that format. */
         int ok=load_thumb_exact(&out[i]);
         if(!ok){
             char msg[256];
             snprintf(msg,sizeof(msg),"thumbnail gallery=%d ext=%s url=%s",
                      out[i].id,out[i].thumb_ext[0]?out[i].thumb_ext:"?",out[i].thumb_url);
             append_context("thumbnail",out[i].id,0,msg);
-            out[i].thumb_pixels=NULL; out[i].thumb_w=out[i].thumb_h=0;
+            out[i].thumb_pixels=NULL;out[i].thumb_w=out[i].thumb_h=0;
         }
     }
     return count;
+}
+
+int nh_fetch_latest(int page,Gallery*out,int max){
+    char url[256];
+    snprintf(url,sizeof(url),"https://nhentai.net/api/v2/galleries?page=%d&per_page=%d",page,max);
+    return nh_fetch_list(url,"Latest galleries",out,max);
+}
+
+int nh_fetch_popular(int page,Gallery*out,int max){
+    char url[256];
+    snprintf(url,sizeof(url),"https://nhentai.net/api/v2/galleries/popular?sort=recent&page=%d&per_page=%d",page,max);
+    return nh_fetch_list(url,"Popular galleries",out,max);
 }
 
 int nh_fetch_gallery(int id,GalleryInfo*info){

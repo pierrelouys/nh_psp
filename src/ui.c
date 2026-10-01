@@ -44,49 +44,71 @@ static void draw_title_cell(int x,int y,int w,int scale,const char *title,int se
 void ui_message(const char *title,const char *message){ui_clear(0xFF0F1014);font_draw_box(12,8,456,2,title,0xFFFFFFFF,0);int y=38;char line[96];const char *p=message?message:"";while(*p&&y<250){int n=0;while(p[n]&&p[n]!='\n'&&n<(int)sizeof(line)-1)n++;memcpy(line,p,(size_t)n);line[n]=0;char b[96];fit_ellipsis(b,sizeof(b),line,456,1);font_draw(12,y,1,b,0xFFFFFFFF);y+=15;p+=n;if(*p=='\n')p++;}ui_present();}
 void ui_wait_buttons_released(void){SceCtrlData pad;for(;;){sceCtrlReadBufferPositive(&pad,1);if(pad.Buttons==0)break;sceKernelDelayThread(30000);}g_last_buttons=0;sceKernelDelayThread(120000);}
 int ui_error_choice(const char *message){ui_message("NHPSP",message);ui_wait_buttons_released();for(;;){SceCtrlData pad;sceCtrlReadBufferPositive(&pad,1);uint32_t b=pad.Buttons,pressed=b&~g_last_buttons;g_last_buttons=b;if(pressed&PSP_CTRL_CROSS){sceKernelDelayThread(120000);return PSP_CTRL_CROSS;}if(pressed&PSP_CTRL_TRIANGLE){sceKernelDelayThread(120000);return PSP_CTRL_TRIANGLE;}sceKernelDelayThread(30000);}}
+int ui_main_menu(void){
+    static const char *items[] = {"POPULAR GALLERIES","LATEST GALLERIES","ARBITRARY GALLERY","EXIT"};
+    int selected=0;
+    ui_wait_buttons_released();
+    for(;;){
+        ui_clear(0xFF0D0E12);
+        font_draw(12,10,2,"NHPSP",0xFFFFFFFF);
+        font_draw(12,38,1,"SELECT SOURCE",0xFFAAAAAA);
+        for(int i=0;i<4;i++){
+            int y=62+i*40;
+            if(i==selected) ui_fill_rect(18,y-4,444,32,0xFF4682D2);
+            else ui_fill_rect(18,y-4,444,32,0xFF24262C);
+            font_draw(30,y+3,1,items[i],0xFFFFFFFF);
+        }
+        ui_fill_rect(0,250,480,22,0xFF17191E);
+        font_draw(12,252,1,"X Select   Up/Down Move",0xFF999999);
+        ui_present();
+        int p=ui_poll();
+        if(!p)continue;
+        if(p&PSP_CTRL_UP){if(--selected<0)selected=3;}
+        else if(p&PSP_CTRL_DOWN){if(++selected>3)selected=0;}
+        else if(p&PSP_CTRL_TRIANGLE)return 3;
+        else if(p&PSP_CTRL_CROSS)return selected;
+    }
+}
+
 static int keypad_digit(int k){static const int d[12]={1,2,3,4,5,6,7,8,9,-1,0,-1};return d[k];}
 int ui_gallery_number(int initial){char num[12];snprintf(num,sizeof(num),"%d",initial>0?initial:0);int len=initial>0?(int)strlen(num):0,sel=0;ui_wait_buttons_released();for(;;){ui_clear(0xFF101217);font_draw(12,10,2,"OPEN GALLERY",0xFFFFFFFF);font_draw(14,38,1,"Gallery number",0xFFBBBBBB);ui_fill_rect(12,54,456,30,0xFF24262C);font_draw_box(20,64,430,2,num[0]?num:"_",0xFFFFFFFF,0);for(int k=0;k<12;k++){int col=k%3,row=k/3,x=112+col*86,y=96+row*36;if(k==sel)ui_fill_rect(x-4,y-3,70,30,0xFF4682D2);char b[4];int d=keypad_digit(k);if(d<0)snprintf(b,sizeof(b),k==9?"<":"OK");else snprintf(b,sizeof(b),"%d",d);font_draw(x+26-(int)strlen(b)*4,y+6,1,b,0xFFFFFFFF);}ui_fill_rect(0,250,480,22,0xFF17191E);font_draw(12,252,1,"X Open   ○ Del   △ Cancel",0xFF999999);ui_present();int p=ui_poll();if(!p)continue;if(p&PSP_CTRL_TRIANGLE)return -1;if(p&PSP_CTRL_UP){sel-=3;if(sel<0)sel+=12;}else if(p&PSP_CTRL_DOWN){sel+=3;if(sel>=12)sel-=12;}else if(p&PSP_CTRL_LEFT){sel--;if(sel<0)sel=11;}else if(p&PSP_CTRL_RIGHT){sel++;if(sel>=12)sel=0;}else if(p&PSP_CTRL_CIRCLE){if(len>0)num[--len]=0;}else if(p&PSP_CTRL_CROSS){int d=keypad_digit(sel);if(d<0&&sel==11){if(len>0)return atoi(num);}else if(d>=0&&len<6){if(len==0&&d==0)continue;num[len++]=(char)('0'+d);num[len]=0;}else if(d<0&&sel==9&&len>0)num[--len]=0;}}}
 
-void ui_home(const Gallery *g,int count,int selected,int page){
+void ui_home(const Gallery *g,int count,int selected,int page,const char *title){
     ui_clear(0xFF0D0E12);
-    font_draw(8,3,1,"NHPSP",0xFFFFFFFF);
-    char pbuf[32];
-    snprintf(pbuf,sizeof(pbuf),"PAGE %d",page);
-    font_draw(407,3,1,pbuf,0xFFBBBBBB);
+    font_draw(8,4,1,title?title:"GALLERIES",0xFFFFFFFF);
+    char pbuf[40];snprintf(pbuf,sizeof(pbuf),"%d",page);font_draw(452,4,1,pbuf,0xFFBBBBBB);
 
-    /* Four-gallery home layout: two columns x two rows.  The reduced page
-       size lets each card use roughly twice the previous thumbnail area. */
-    for(int i=0;i<count && i<4;i++){
+    const int card_w=232,card_h=105, gap_x=8, gap_y=6, top=22;
+    for(int i=0;i<count;i++){
         int col=i&1,row=i>>1;
-        int x=col?244:6,y=24+row*108,w=226,h=100;
-
-        if(i==selected) ui_fill_rect(x-2,y-2,w+4,h+4,0xFF4682D2);
-        ui_fill_rect(x,y,w,h,0xFF24262C);
+        int x=8+col*(card_w+gap_x),y=top+row*(card_h+gap_y);
+        if(i==selected)ui_fill_rect(x-2,y-2,card_w+4,card_h+4,0xFF4682D2);
+        ui_fill_rect(x,y,card_w,card_h,0xFF24262C);
 
         if(g[i].thumb_pixels){
-            int tw=68,th=90;
+            int tw=62,th=90;
             if(g[i].thumb_w>0&&g[i].thumb_h>0){
-                if((long)g[i].thumb_w*90>(long)g[i].thumb_h*68)
-                    th=(int)((long)g[i].thumb_h*68/g[i].thumb_w);
+                if((long)g[i].thumb_w*90>(long)g[i].thumb_h*62)
+                    th=(int)((long)g[i].thumb_h*62/g[i].thumb_w);
                 else
                     tw=(int)((long)g[i].thumb_w*90/g[i].thumb_h);
             }
             ui_draw_bitmap(g[i].thumb_pixels,g[i].thumb_w,g[i].thumb_h,
-                           x+4+(68-tw)/2,y+5+(90-th)/2,tw,th);
+                           x+4+(62-tw)/2,y+5+(90-th)/2,tw,th);
         }else{
-            font_draw(x+24,y+36,2,"—",0xFF888888);
+            font_draw(x+19,y+43,2,"—",0xFF888888);
         }
 
-        draw_title_cell(x+78,y+8,140,1,g[i].title,i==selected);
-        char idbuf[40];
-        snprintf(idbuf,sizeof(idbuf),"#%d",g[i].id);
-        font_draw(x+78,y+68,1,idbuf,0xFFAAAAAA);
+        draw_title_cell(x+72,y+8,150,1,g[i].title,i==selected);
+        char idbuf[40];snprintf(idbuf,sizeof(idbuf),"%d",g[i].id);
+        font_draw(x+72,y+79,1,idbuf,0xFFAAAAAA);
     }
 
     ui_fill_rect(0,250,480,22,0xFF17191E);
-    font_draw(8,252,1,"X Open   L/R Page   □ Jump   △ Back",0xFF999999);
+    font_draw(8,252,1,"X Open   L/R Page   TRI Back",0xFF999999);
     ui_present();
 }
+
 int ui_poll(void){SceCtrlData pad;sceCtrlReadBufferPositive(&pad,1);uint32_t now=pad.Buttons,pressed=now&~g_last_buttons;g_last_buttons=now;if(pressed)sceKernelDelayThread(120000);else sceKernelDelayThread(30000);return(int)pressed;}
 void ui_read_input(uint32_t *pressed,uint32_t *held,int *analog_x,int *analog_y){SceCtrlData pad;sceCtrlReadBufferPositive(&pad,1);uint32_t now=pad.Buttons;if(pressed)*pressed=now&~g_last_buttons;if(held)*held=now;if(analog_x)*analog_x=(int)pad.Lx-128;if(analog_y)*analog_y=(int)pad.Ly-128;g_last_buttons=now;}
 void ui_wait_exit(void){ui_wait_buttons_released();for(;;){SceCtrlData pad;sceCtrlReadBufferPositive(&pad,1);if(pad.Buttons&PSP_CTRL_TRIANGLE){sceKernelDelayThread(120000);return;}sceKernelDelayThread(30000);}}

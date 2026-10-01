@@ -54,18 +54,29 @@ static int write_ca_bundle(void) {
     return wrote == nh_ca_bundle_len;
 }
 
-static int normal_app(void) {
-    int page=1,selected=0;Gallery galleries[MAX_GALLERIES];int count=0;
+static int run_gallery_browser(const char *title, int popular){
+    int page=1,selected=0;
+    Gallery galleries[MAX_GALLERIES];int count=0;
+    memset(galleries,0,sizeof(galleries));
     for(;;){
-        ui_message("NHPSP","Loading latest galleries...");
-        Gallery next[MAX_GALLERIES]; memset(next,0,sizeof(next));
-        int next_count=nh_fetch_latest(page,next,MAX_GALLERIES);
-        if(next_count<=0){char err[300];snprintf(err,sizeof(err),"Latest galleries failed.\n%s\n\nDetails: ms0:/PSP/GAME/NHPSP/errors.log\n\nX retry   TRI exit",nh_last_error());int a=ui_error_choice(err);if(a==PSP_CTRL_TRIANGLE)return 0;continue;}
+        ui_message("NHPSP",popular?"Loading popular galleries...":"Loading latest galleries...");
+        Gallery next[MAX_GALLERIES];memset(next,0,sizeof(next));
+        int next_count=popular?nh_fetch_popular(page,next,MAX_GALLERIES):nh_fetch_latest(page,next,MAX_GALLERIES);
+        if(next_count<=0){
+            char err[300];
+            snprintf(err,sizeof(err),"%s failed.\n%s\n\nDetails: ms0:/PSP/GAME/NHPSP/errors.log\n\nX retry   TRI back",title,nh_last_error());
+            int a=ui_error_choice(err);
+            if(a==PSP_CTRL_TRIANGLE){nh_free_galleries(galleries,count);return 0;}
+            continue;
+        }
         nh_free_galleries(galleries,count);
         memcpy(galleries,next,sizeof(galleries));
         count=next_count;
+        if(selected>=count)selected=count-1;
+
         for(;;){
-            ui_home(galleries,count,selected,page);int a=ui_poll();if(!a)continue;
+            ui_home(galleries,count,selected,page,title);
+            int a=ui_poll();if(!a)continue;
             if(a&PSP_CTRL_TRIANGLE){nh_free_galleries(galleries,count);return 0;}
             if(a&PSP_CTRL_LTRIGGER){if(page>1){page--;selected=0;break;}}
             else if(a&PSP_CTRL_RTRIGGER){page++;selected=0;break;}
@@ -74,8 +85,26 @@ static int normal_app(void) {
             else if(a&PSP_CTRL_UP){if(selected>=2)selected-=2;}
             else if(a&PSP_CTRL_DOWN){if(selected+2<count)selected+=2;}
             else if(a&PSP_CTRL_CROSS){ui_wait_buttons_released();reader_run(&galleries[selected]);}
-            else if(a&PSP_CTRL_SQUARE){int id=ui_gallery_number(0);if(id>0){Gallery direct;memset(&direct,0,sizeof(direct));direct.id=id;snprintf(direct.title,sizeof(direct.title),"Gallery %d",id);reader_run(&direct);}ui_wait_buttons_released();}
         }
+    }
+}
+
+static int normal_app(void) {
+    for(;;){
+        int choice=ui_main_menu();
+        if(choice==0){run_gallery_browser("POPULAR GALLERIES",1);}
+        else if(choice==1){run_gallery_browser("LATEST GALLERIES",0);}
+        else if(choice==2){
+            int id=ui_gallery_number(0);
+            if(id>0){
+                Gallery direct;memset(&direct,0,sizeof(direct));
+                direct.id=id;
+                snprintf(direct.title,sizeof(direct.title),"Gallery %d",id);
+                ui_wait_buttons_released();
+                reader_run(&direct);
+            }
+        }
+        else return 0;
     }
 }
 
