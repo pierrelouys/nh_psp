@@ -101,10 +101,9 @@ int main(int argc, char **argv) {
         ui_wait_exit(); ui_shutdown(); sceKernelExitGame(); return 0;
     }
 
-    /* Diagnostic build: immediately prove the exact full-size WebP path.
-       This returns to the unchanged normal app afterward. */
-    diagnostics_direct_full_image();
-
+#if NHPSP_DIRECT_WEBP_DIAGNOSTIC
+    diagnostics_direct_webp();
+#endif
     normal_app();
 
     http_shutdown();

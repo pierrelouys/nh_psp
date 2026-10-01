@@ -130,6 +130,9 @@ static struct curl_slist *add_psp_resolve(const char *url) {
         resolve = curl_slist_append(resolve, "nhentai.net:443:104.26.5.188");
     } else if (strstr(url, "https://i.nhentai.net/") == url) {
         resolve = curl_slist_append(resolve, "i.nhentai.net:443:213.152.165.54");
+    } else if (strstr(url, "https://i1.nhentai.net/") == url) {
+        /* i1 is deliberately left to normal DNS. The diagnostic build uses the
+           exact hostname requested by the user rather than substituting i.nhentai.net. */
     } else if (strstr(url, "https://t.nhentai.net/") == url) {
         resolve = curl_slist_append(resolve, "t.nhentai.net:443:213.152.165.53");
     }
@@ -330,15 +333,17 @@ int http_tls_probe(const char *url, int verify, HttpInfo *info) {
     return 1;
 }
 
-int http_get_to_memory(const char *url, unsigned char **data, size_t *len, size_t max_bytes, long *status) {
+int http_get_to_memory_ex(const char *url, unsigned char **data, size_t *len, size_t max_bytes,
+                           long timeout_sec, HttpInfo *info) {
+    clear_info(info);
     g_current_download_kbps = 0.0; g_current_bytes = 0; g_speed_last_ms = 0; g_speed_last_bytes = 0;
     if (data) *data = NULL;
     if (len) *len = 0;
-    if (status) *status = 0;
     if (!g_curl || !data || !len) { set_error("HTTP is not initialized"); return 0; }
 
     MemSink sink; memset(&sink, 0, sizeof(sink)); sink.max_bytes = max_bytes;
     char errbuf[CURL_ERROR_SIZE]; memset(errbuf, 0, sizeof(errbuf));
+    FILE *trace = fopen(CACHE_DIR "/curl-trace.log", "ab");
 
     curl_easy_reset(g_curl);
     struct curl_slist *psp_resolve = add_psp_resolve(url);
@@ -346,10 +351,10 @@ int http_get_to_memory(const char *url, unsigned char **data, size_t *len, size_
     curl_easy_setopt(g_curl, CURLOPT_URL, url);
     curl_easy_setopt(g_curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(g_curl, CURLOPT_MAXREDIRS, 5L);
-    curl_easy_setopt(g_curl, CURLOPT_USERAGENT, "NHPSP/0.3 (PlayStation Portable homebrew)");
+    curl_easy_setopt(g_curl, CURLOPT_USERAGENT, "NHPSP/0.4-direct-webp-diagnostic");
     curl_easy_setopt(g_curl, CURLOPT_ACCEPT_ENCODING, "gzip");
-    curl_easy_setopt(g_curl, CURLOPT_CONNECTTIMEOUT, 15L);
-    curl_easy_setopt(g_curl, CURLOPT_TIMEOUT, 45L);
+    curl_easy_setopt(g_curl, CURLOPT_CONNECTTIMEOUT, timeout_sec);
+    curl_easy_setopt(g_curl, CURLOPT_TIMEOUT, timeout_sec + 30L);
     curl_easy_setopt(g_curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(g_curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     curl_easy_setopt(g_curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
@@ -364,17 +369,37 @@ int http_get_to_memory(const char *url, unsigned char **data, size_t *len, size_
     curl_easy_setopt(g_curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
     curl_easy_setopt(g_curl, CURLOPT_CAPATH, NULL);
     curl_easy_setopt(g_curl, CURLOPT_CAINFO, "ms0:/PSP/GAME/NHPSP/cacert.pem");
+    if (trace) {
+        curl_easy_setopt(g_curl, CURLOPT_VERBOSE, 1L);
+        curl_easy_setopt(g_curl, CURLOPT_STDERR, trace);
+    }
 
     CURLcode rc = curl_easy_perform(g_curl);
-    long code = 0, os_errno = 0; char *primary = NULL; double total_seconds=0.0;
+    long code = 0, os_errno = 0; char *primary = NULL, *local = NULL, *effective = NULL, *ctype = NULL;
+    double total_seconds = 0.0;
     curl_easy_getinfo(g_curl, CURLINFO_TOTAL_TIME, &total_seconds);
-    g_last_download_bytes=sink.bytes; g_last_download_seconds=total_seconds;
-    if (total_seconds > 0.0) g_current_download_kbps=((double)sink.bytes/1024.0)/total_seconds;
     curl_easy_getinfo(g_curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_getinfo(g_curl, CURLINFO_OS_ERRNO, &os_errno);
     curl_easy_getinfo(g_curl, CURLINFO_PRIMARY_IP, &primary);
+    curl_easy_getinfo(g_curl, CURLINFO_LOCAL_IP, &local);
+    curl_easy_getinfo(g_curl, CURLINFO_EFFECTIVE_URL, &effective);
+    curl_easy_getinfo(g_curl, CURLINFO_CONTENT_TYPE, &ctype);
+    g_last_download_bytes=sink.bytes; g_last_download_seconds=total_seconds;
+    if (total_seconds > 0.0) g_current_download_kbps=((double)sink.bytes/1024.0)/total_seconds;
     if (psp_resolve) curl_slist_free_all(psp_resolve);
+    if (trace) fclose(trace);
+
+    if (info) {
+        info->curl_code = rc; info->http_status = code; info->os_errno = os_errno;
+        info->total_seconds = total_seconds; info->downloaded_bytes = sink.bytes;
+        if (primary) snprintf(info->primary_ip, sizeof(info->primary_ip), "%s", primary);
+        if (local) snprintf(info->local_ip, sizeof(info->local_ip), "%s", local);
+        if (effective) snprintf(info->effective_url, sizeof(info->effective_url), "%s", effective);
+        if (ctype) snprintf(info->content_type, sizeof(info->content_type), "%s", ctype);
+        if (errbuf[0]) snprintf(info->error, sizeof(info->error), "%s", errbuf);
+    }
     if (status) *status = code;
+
     if (rc != CURLE_OK) {
         const char *e = errbuf[0] ? errbuf : curl_easy_strerror(rc);
         set_error(e); log_http_error(url, rc, code, os_errno, e, primary);
@@ -387,6 +412,10 @@ int http_get_to_memory(const char *url, unsigned char **data, size_t *len, size_
     }
     *data = sink.data; *len = sink.bytes; g_error[0] = 0;
     return 1;
+}
+
+int http_get_to_memory(const char *url, unsigned char **data, size_t *len, size_t max_bytes, long *status) {
+    return http_get_to_memory_ex(url, data, len, max_bytes, 15L, NULL);
 }
 
 int http_get_to_file(const char *url, const char *path, long *status) {
