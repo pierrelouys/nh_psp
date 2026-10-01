@@ -1,5 +1,5 @@
 TARGET = nhpsp
-OBJS = src/main.o src/http.o src/nh.o src/json.o src/ui.o src/font.o src/reader.o src/image.o src/ca_bundle.o src/webp_impl.o
+OBJS = src/main.o src/http.o src/nh.o src/json.o src/ui.o src/font.o src/reader.o src/image.o src/ca_bundle.o src/webp_impl.o src/diagnostics.o
 
 INCDIR = src
 DIRECT_WEBP_DIAGNOSTIC ?= 1
