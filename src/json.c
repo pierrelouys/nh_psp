@@ -188,40 +188,6 @@ static int json_image_extension_at(const char *object, const char *end, char *ou
     return 0;
 }
 
-static int parse_gallery_thumbnail_object(const char *object, const char *end, Gallery *g) {
-    if (!object || !end || !g) return 0;
-
-    /* Prefer a concrete filename/path when the list API supplies one. */
-    char ext[5] = {0};
-    if (json_image_extension_at(object, end, ext, sizeof(ext))) {
-        snprintf(g->thumb_ext, sizeof(g->thumb_ext), "%s", ext);
-        g->thumb_type = (char)ext[0];
-        return 1;
-    }
-
-    /* The normal galleries-list API supplies images.thumbnail.t rather than
-       a filename. Convert that API value to the actual file extension once,
-       without making any network guesses. */
-    char t[8] = {0};
-    if (json_string_range(object, end, "t", t, sizeof(t)) && t[0] && !t[1]) {
-        const char *mapped = NULL;
-        switch (t[0]) {
-            case 'j': mapped = "jpg"; break;
-            case 'p': mapped = "png"; break;
-            case 'g': mapped = "gif"; break;
-            case 'w': mapped = "webp"; break;
-            case 'b': mapped = "bmp"; break;
-            default: break;
-        }
-        if (mapped) {
-            snprintf(g->thumb_ext, sizeof(g->thumb_ext), "%s", mapped);
-            g->thumb_type = t[0];
-            return 1;
-        }
-    }
-    return 0;
-}
-
 static int parse_gallery_object(const char *begin, const char *end, Gallery *g) {
     memset(g,0,sizeof(*g));
     if(!json_int_or_string_range(begin,end,"id",&g->id)) return 0;
@@ -243,58 +209,87 @@ static int parse_gallery_object(const char *begin, const char *end, Gallery *g) 
     if(!g->title[0]) snprintf(g->title,sizeof(g->title),"Gallery %d",g->id);
 
     /*
-     * Latest/search responses normally expose the cover thumbnail as:
+     * The current latest/popular API response contains a concrete thumbnail
+     * path directly on the gallery object, for example:
+     *   "thumbnail":"galleries/4218837/thumb.webp"
      *
-     *   "images":{"thumbnail":{"t":"w", ...}}
-     *
-     * Some responses instead provide a concrete thumbnail path/URL.  Read
-     * the actual thumbnail object and its metadata directly.  Do not probe
-     * jpg/webp/etc. over HTTP: the API has already told us the type.
+     * Use that value verbatim.  Do not guess an extension or probe formats.
+     * Older responses may instead put the thumbnail in an object; those
+     * forms remain supported below.
      */
-    const char *images_key=find_key(begin,end,"images");
-    if(images_key){
-        const char *images=find_key_value(images_key,end,"images");
-        const char *ie=(images && *images=='{') ? object_end(images,end) : NULL;
-        if(ie){
-            const char *thumb=find_key_value(images,ie,"thumbnail");
-            if(thumb && *thumb=='{'){
-                const char *te=object_end(thumb,ie);
+    if (json_string_range(begin, end, "thumbnail", g->thumb_url, sizeof(g->thumb_url))) {
+        const char *q = strrchr(g->thumb_url, '.');
+        if (q && q[1] && strlen(q + 1) < sizeof(g->thumb_ext)) {
+            for (size_t i = 0; q[1 + i] && i + 1 < sizeof(g->thumb_ext); ++i)
+                g->thumb_ext[i] = (char)tolower((unsigned char)q[1 + i]);
+            g->thumb_ext[strlen(q + 1) < sizeof(g->thumb_ext) ? strlen(q + 1) : sizeof(g->thumb_ext)-1] = 0;
+            g->thumb_type = g->thumb_ext[0];
+        }
+    }
+
+    /* Compatibility with older responses where thumbnail is an object. */
+    if (!g->thumb_url[0]) {
+        const char *thumb_key=find_key(begin,end,"thumbnail");
+        if(thumb_key){
+            const char *tv=find_key_value(thumb_key,end,"thumbnail");
+            if(tv && *tv=='{'){
+                const char *te=object_end(tv,end);
                 if(te){
-                    parse_gallery_thumbnail_object(thumb,te,g);
-                    json_string_range(thumb,te,"s",g->thumb_url,sizeof(g->thumb_url));
-                    if(!g->thumb_url[0]) json_string_range(thumb,te,"url",g->thumb_url,sizeof(g->thumb_url));
-                    if(!g->thumb_url[0]) json_string_range(thumb,te,"path",g->thumb_url,sizeof(g->thumb_url));
-                    if(!g->thumb_ext[0]) {
-                        const char *q=strrchr(g->thumb_url,'.');
-                        if(q && q[1] && strlen(q+1)<sizeof(g->thumb_ext))
-                            snprintf(g->thumb_ext,sizeof(g->thumb_ext),"%s",q+1);
+                    char ext[5]={0};
+                    if(json_image_extension_at(tv,te,ext,sizeof(ext))) {
+                        snprintf(g->thumb_ext,sizeof(g->thumb_ext),"%s",ext);
+                        g->thumb_type=(char)(ext[0]);
+                    }
+                    json_string_range(tv,te,"s",g->thumb_url,sizeof(g->thumb_url));
+                    if(!g->thumb_url[0]) json_string_range(tv,te,"url",g->thumb_url,sizeof(g->thumb_url));
+                    if(!g->thumb_url[0]) json_string_range(tv,te,"path",g->thumb_url,sizeof(g->thumb_url));
+                }
+            }
+        }
+    }
+
+    /* Compatibility with nested images.thumbnail objects. */
+    if (!g->thumb_url[0]) {
+        const char *images_key=find_key(begin,end,"images");
+        if(images_key){
+            const char *images=find_key_value(images_key,end,"images");
+            const char *ie=(images && *images=='{') ? object_end(images,end) : NULL;
+            if(ie){
+                const char *thumb2=find_key_value(images,ie,"thumbnail");
+                if(thumb2 && *thumb2=='{'){
+                    const char *te=object_end(thumb2,ie);
+                    if(te){
+                        char ext[5]={0};
+                        if(json_image_extension_at(thumb2,te,ext,sizeof(ext))) {
+                            snprintf(g->thumb_ext,sizeof(g->thumb_ext),"%s",ext);
+                            g->thumb_type=(char)(ext[0]);
+                        }
+                        json_string_range(thumb2,te,"s",g->thumb_url,sizeof(g->thumb_url));
+                        if(!g->thumb_url[0]) json_string_range(thumb2,te,"url",g->thumb_url,sizeof(g->thumb_url));
+                        if(!g->thumb_url[0]) json_string_range(thumb2,te,"path",g->thumb_url,sizeof(g->thumb_url));
                     }
                 }
             }
         }
     }
 
-    /* Compatibility with responses that put thumbnail directly on gallery. */
-    if(!g->thumb_ext[0]){
-        const char *thumb=find_key_value(begin,end,"thumbnail");
-        if(thumb && *thumb=='{'){
-            const char *te=object_end(thumb,end);
-            if(te){
-                parse_gallery_thumbnail_object(thumb,te,g);
-                if(!g->thumb_url[0]) json_string_range(thumb,te,"s",g->thumb_url,sizeof(g->thumb_url));
-                if(!g->thumb_url[0]) json_string_range(thumb,te,"url",g->thumb_url,sizeof(g->thumb_url));
-                if(!g->thumb_url[0]) json_string_range(thumb,te,"path",g->thumb_url,sizeof(g->thumb_url));
-                if(!g->thumb_ext[0]) {
-                    const char *q=strrchr(g->thumb_url,'.');
-                    if(q && q[1] && strlen(q+1)<sizeof(g->thumb_ext))
-                        snprintf(g->thumb_ext,sizeof(g->thumb_ext),"%s",q+1);
-                }
-            }
+    /* Derive the extension only from the supplied filename/path. */
+    if(!g->thumb_ext[0] && g->thumb_url[0]) {
+        const char *q=strrchr(g->thumb_url,'.');
+        if(q && q[1] && strlen(q+1)<sizeof(g->thumb_ext)) {
+            snprintf(g->thumb_ext,sizeof(g->thumb_ext),"%s",q+1);
+            for(size_t i=0;g->thumb_ext[i];++i)
+                g->thumb_ext[i]=(char)tolower((unsigned char)g->thumb_ext[i]);
+            g->thumb_type=g->thumb_ext[0];
         }
     }
 
-    if(g->media_id>0 && g->thumb_ext[0])
-        snprintf(g->thumb_url,sizeof(g->thumb_url),"https://t.nhentai.net/galleries/%d/thumb.%s",g->media_id,g->thumb_ext);
+    /* Convert the API path to the thumbnail host URL without changing its filename. */
+    if(g->thumb_url[0] && strncmp(g->thumb_url,"http://",7)!=0 && strncmp(g->thumb_url,"https://",8)!=0) {
+        char path[sizeof(g->thumb_url)];
+        snprintf(path,sizeof(path),"%s",g->thumb_url);
+        snprintf(g->thumb_url,sizeof(g->thumb_url),"https://t.nhentai.net/%s",path[0]=='/'?path+1:path);
+    }
 
     return g->id>0 && g->media_id>0;
 }

@@ -57,15 +57,16 @@ static int load_thumb_ext(Gallery *g, const char *ext){
 }
 
 static int load_thumb_exact(Gallery *g){
-    if(!g || !g->thumb_ext[0]) return 0;
-    return load_thumb_ext(g,g->thumb_ext);
+    if(!g || !g->thumb_url[0]) return 0;
+    if(load_thumb_url(g,g->thumb_url)) return 1;
+    return 0;
 }
 
 
 int nh_fetch_latest(int page,Gallery*out,int max){
     if(!out||max<=0)return 0;
     memset(out,0,(size_t)max*sizeof(*out));
-    char url[256];snprintf(url,sizeof(url),"https://nhentai.net/api/v2/galleries?page=%d&per_page=%d",page,max);
+    char url[256];snprintf(url,sizeof(url),"https://nhentai.net/api/v2/galleries/popular?sort=recent&page=%d",page);
     unsigned char*json=NULL;size_t json_len=0;long status=0;
     if(!http_get_to_memory(url,&json,&json_len,1024*1024,&status)){
         snprintf(g_err,sizeof(g_err),"Latest API request failed: %.220s",nh_last_error());return 0;
