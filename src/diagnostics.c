@@ -1,5 +1,91 @@
 #include "app.h"
 
+
+static void direct_diag_log(const char *stage, const char *detail) {
+    FILE *fp = fopen("ms0:/PSP/GAME/NHPSP/errors.log", "ab");
+    if (!fp) return;
+    fprintf(fp, "\n=== DIRECT FULL IMAGE DIAGNOSTIC ===\nSTAGE: %s\n%s\n",
+            stage ? stage : "", detail ? detail : "");
+    fclose(fp);
+}
+
+int diagnostics_direct_full_image(void) {
+    const char *url = "https://i1.nhentai.net/galleries/4218837/1.webp";
+    const char *path = CACHE_DIR "/direct-full-4218837-1.webp";
+    HttpInfo info;
+    uint32_t *pix = NULL;
+    int w = 0, h = 0, sw = 0, sh = 0, lossless = 0, alpha = 0;
+    size_t file_len = 0;
+    char logbuf[700];
+
+    direct_diag_log("START", "URL=https://i1.nhentai.net/galleries/4218837/1.webp\nThis test bypasses gallery/API URL construction and opens this exact URL.");
+    ui_message("FULL IMAGE TEST", "DIRECT TEST\n\nhttps://i1.nhentai.net/galleries/4218837/1.webp\n\nDownloading exact URL...");
+
+    int ok = http_get_to_file_ex(url, path, 32u * 1024u * 1024u, 30L, &info);
+    snprintf(logbuf, sizeof(logbuf),
+             "URL=%s\nOK=%d CURL=%d HTTP=%ld OSERR=%ld IP=%s\nBYTES=%lu TIME=%.2f ERROR=%s\nTRACE=ms0:/PSP/GAME/NHPSP/cache/curl-trace.log",
+             url, ok, (int)info.curl_code, info.http_status, info.os_errno,
+             info.primary_ip[0] ? info.primary_ip : "-", (unsigned long)file_len,
+             info.total_seconds, info.error[0] ? info.error : "-");
+    direct_diag_log("HTTP", logbuf);
+
+    if (!ok) {
+        char msg[850];
+        snprintf(msg, sizeof(msg),
+                 "HTTP FAILED\n\nCURL: %d\nHTTP: %ld\nOSERR: %ld\nIP: %s\n\n%s\n\nTRACE: cache/curl-trace.log\n\nTriangle = continue",
+                 (int)info.curl_code, info.http_status, info.os_errno,
+                 info.primary_ip[0] ? info.primary_ip : "-",
+                 info.error[0] ? info.error : "(no curl error)");
+        ui_message("FULL IMAGE TEST", msg);
+        ui_wait_exit();
+        return 0;
+    }
+
+    /* Get the exact file length before decode for diagnostics. */
+    FILE *fp = fopen(path, "rb");
+    if (fp) {
+        fseek(fp, 0, SEEK_END);
+        long n = ftell(fp);
+        fclose(fp);
+        if (n > 0) file_len = (size_t)n;
+    }
+    snprintf(logbuf, sizeof(logbuf), "PATH=%s\nFILE_BYTES=%lu\nHTTP=%ld\nIP=%s",
+             path, (unsigned long)file_len, info.http_status,
+             info.primary_ip[0] ? info.primary_ip : "-");
+    direct_diag_log("DOWNLOAD_OK", logbuf);
+
+    ui_message("FULL IMAGE TEST", "HTTP SUCCESS\n\nDecoding exact downloaded WebP...\n\nNormal 2.4MP/lossless restrictions are NOT used by this test.");
+    ok = image_load_webp_diagnostic_file(path, &pix, &w, &h, &sw, &sh, &lossless, &alpha, &file_len);
+    snprintf(logbuf, sizeof(logbuf),
+             "FILE_BYTES=%lu\nHEADER_DIMS=%dx%d\nDECODE_DIMS=%dx%d\nLOSSLESS=%d ALPHA=%d\nDECODE_OK=%d",
+             (unsigned long)file_len, sw, sh, w, h, lossless, alpha, ok);
+    direct_diag_log("DECODE", logbuf);
+
+    if (!ok) {
+        ui_message("FULL IMAGE TEST", "HTTP SUCCESS\n\nWEBP DECODE FAILED.\n\nSee errors.log for dimensions, lossless/alpha flags, and curl-trace.log for the transfer.\n\nTriangle = continue");
+        ui_wait_exit();
+        return 0;
+    }
+
+    ui_clear(0xFF000000);
+    int dw = w, dh = h;
+    if ((long)dw * SCREEN_H > (long)dh * SCREEN_W) {
+        dw = SCREEN_W;
+        dh = (int)((long)h * dw / w);
+    } else if (dh > SCREEN_H) {
+        dh = SCREEN_H;
+        dw = (int)((long)w * dh / h);
+    }
+    ui_draw_bitmap(pix, w, h, (SCREEN_W - dw) / 2, (SCREEN_H - dh) / 2, dw, dh);
+    font_draw(5, 5, 1, "DIRECT 4218837/1.webp", 0xFFFFFFFF);
+    font_draw(5, 263, 1, "TRIANGLE = CONTINUE", 0xFFFFFFFF);
+    ui_present();
+    direct_diag_log("DISPLAY", "SUCCESS: decoded pixels were submitted to the PSP framebuffer.");
+    ui_wait_exit();
+    image_free(pix);
+    return 1;
+}
+
 static const char *test_name(int n) {
     switch (n) {
         case 0: return "HTTP  example.org";

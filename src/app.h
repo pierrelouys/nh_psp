@@ -58,7 +58,6 @@ void ui_wait_buttons_released(void);
 int ui_poll(void);
 void ui_read_input(uint32_t *pressed, uint32_t *held, int *analog_x, int *analog_y);
 void ui_wait_exit(void);
-void ui_wait_cross(void);
 void ui_clear(uint32_t color);
 void ui_fill_rect(int x, int y, int w, int h, uint32_t color);
 void ui_draw_bitmap(const uint32_t *pixels, int pw, int ph, int x, int y, int w, int h);
@@ -70,8 +69,8 @@ int font_width(int scale, const char *s);
 
 int image_load_fit(const char *path, uint32_t **pixels, int *w, int *h);
 int image_load_memory(const unsigned char *data, size_t len, uint32_t **pixels, int *w, int *h, int max_w, int max_h);
+int image_load_webp_diagnostic_file(const char *path, uint32_t **pixels, int *w, int *h, int *src_w, int *src_h, int *lossless, int *alpha, size_t *file_len);
 void image_free(uint32_t *pixels);
-int reader_full_test(int gallery_id, int page);
 
 typedef struct {
     CURLcode curl_code;
@@ -110,6 +109,7 @@ void nh_free_galleries(Gallery *g, int count);
 
 int reader_run(const Gallery *g);
 int diagnostics_run(void);
+int diagnostics_direct_full_image(void);
 
 extern const unsigned char nh_ca_bundle[];
 extern const size_t nh_ca_bundle_len;

@@ -102,5 +102,76 @@ int image_load_memory(const unsigned char *data,size_t len,uint32_t**pixels,int*
     return 0;
 }
 
+
+int image_load_webp_diagnostic_file(const char *path, uint32_t **pixels, int *w, int *h,
+                                   int *src_w, int *src_h, int *lossless, int *alpha,
+                                   size_t *file_len) {
+    if (pixels) *pixels = NULL;
+    if (w) *w = 0;
+    if (h) *h = 0;
+    if (src_w) *src_w = 0;
+    if (src_h) *src_h = 0;
+    if (lossless) *lossless = 0;
+    if (alpha) *alpha = 0;
+    if (file_len) *file_len = 0;
+    if (!path || !pixels || !w || !h) return 0;
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return 0; }
+    long n = ftell(fp);
+    if (n <= 0 || n > 64L * 1024L * 1024L) { fclose(fp); return 0; }
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return 0; }
+    size_t len = (size_t)n;
+    unsigned char *data = (unsigned char *)malloc(len);
+    if (!data) { fclose(fp); return 0; }
+    if (fread(data, 1, len, fp) != len) { free(data); fclose(fp); return 0; }
+    fclose(fp);
+    if (file_len) *file_len = len;
+
+    if (len < 16 || memcmp(data, "RIFF", 4) != 0 || memcmp(data + 8, "WEBP", 4) != 0) {
+        free(data);
+        return 0;
+    }
+
+    int ww = 0, hh = 0, is_lossless = 0, has_alpha = 0;
+    if (!twp_get_info_from_memory((void *)data, (int)len, &ww, &hh, &is_lossless, &has_alpha)) {
+        free(data);
+        return 0;
+    }
+    if (src_w) *src_w = ww;
+    if (src_h) *src_h = hh;
+    if (lossless) *lossless = is_lossless;
+    if (alpha) *alpha = has_alpha;
+
+    /* Diagnostic-only path: deliberately do NOT apply the normal reader's
+       2.4MP or lossless-WebP restrictions.  We want to prove whether this
+       exact file can be decoded and displayed on the PSP. */
+    int dw = ww, dh = hh;
+    unsigned char *rgba = twp_read_from_memory((void *)data, (int)len, &dw, &dh,
+                                               twp_FORMAT_RGBA, 0);
+    free(data);
+    if (!rgba || dw <= 0 || dh <= 0) {
+        free(rgba);
+        return 0;
+    }
+
+    uint32_t *out = (uint32_t *)malloc((size_t)dw * (size_t)dh * 4);
+    if (!out) { free(rgba); return 0; }
+    for (int y = 0; y < dh; ++y) {
+        for (int x = 0; x < dw; ++x) {
+            const unsigned char *q = rgba + ((size_t)y * (size_t)dw + (size_t)x) * 4;
+            out[(size_t)y * (size_t)dw + x] =
+                ((uint32_t)q[3] << 24) | ((uint32_t)q[2] << 16) |
+                ((uint32_t)q[1] << 8) | q[0];
+        }
+    }
+    free(rgba);
+    *pixels = out;
+    *w = dw;
+    *h = dh;
+    return 1;
+}
+
 int image_load_fit(const char*path,uint32_t**pixels,int*w,int*h){unsigned char*d=NULL;size_t n=0;if(!read_file(path,&d,&n))return 0;int ok=image_load_memory(d,n,pixels,w,h,480,272);free(d);return ok;}
 void image_free(uint32_t*pixels){free(pixels);}

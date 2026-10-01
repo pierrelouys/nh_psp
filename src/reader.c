@@ -79,56 +79,6 @@ static int gallery_detail_run(int id,GalleryInfo *out_info){
     }
 }
 
-
-
-/* Diagnostic build: exercise the normal gallery metadata -> exact full-size
- * URL -> HTTP download -> image decoder path immediately at startup.
- * The normal application remains intact and starts after X. */
-static void diagnostic_fit_and_draw(const uint32_t *pix, int w, int h){
-    ui_clear(0xFF0D0E12);
-    int dw=w, dh=h;
-    if(dw>SCREEN_W){dh=(int)((long long)dh*SCREEN_W/dw);dw=SCREEN_W;}
-    if(dh>SCREEN_H-28){dw=(int)((long long)dw*(SCREEN_H-28)/dh);dh=SCREEN_H-28;}
-    int x=(SCREEN_W-dw)/2, y=20+(SCREEN_H-28-dh)/2;
-    ui_draw_bitmap(pix,w,h,x,y,dw,dh);
-    char b[160];snprintf(b,sizeof(b),"FULL TEST  %dx%d   X = continue",w,h);font_draw(6,3,1,b,0xFFFFFFFF);
-    ui_present();
-}
-
-int reader_full_test(int gallery_id, int page){
-    GalleryInfo info;
-    if(!nh_fetch_gallery(gallery_id,&info)){
-        char msg[420];snprintf(msg,sizeof(msg),"FULL IMAGE TEST FAILED\n\nGallery %d API failed.\n%s\n\nPress X to continue.",gallery_id,nh_last_error());
-        ui_message("FULL IMAGE TEST",msg);ui_wait_cross();return 0;
-    }
-    if(page<0 || page>=info.num_pages){
-        char msg[320];snprintf(msg,sizeof(msg),"FULL IMAGE TEST FAILED\n\nGallery %d has %d pages; requested page %d.\n\nPress X to continue.",gallery_id,info.num_pages,page+1);
-        ui_message("FULL IMAGE TEST",msg);ui_wait_cross();return 0;
-    }
-    const char *ext=info.page_exts[page];
-    char url[256];snprintf(url,sizeof(url),"https://i.nhentai.net/galleries/%d/%d.%s",info.media_id,page+1,ext[0]?ext:"?");
-    char loading[320];snprintf(loading,sizeof(loading),"Gallery %d / page %d\n\n%s\n\nDownloading...",gallery_id,page+1,url);ui_message("FULL IMAGE TEST",loading);
-
-    unsigned char *data=NULL;size_t len=0;
-    if(!nh_download_page_memory(&info,page,&data,&len)){
-        char msg[420];snprintf(msg,sizeof(msg),"FULL IMAGE TEST FAILED\n\n%s\n\n%s\n\nPress X to continue.",url,nh_last_error());
-        ui_message("FULL IMAGE TEST",msg);ui_wait_cross();return 0;
-    }
-
-    uint32_t *pix=NULL;int w=0,h=0;
-    int ok=image_load_memory(data,len,&pix,&w,&h,0,0);
-    if(!ok){
-        char sig[24];memset(sig,0,sizeof(sig));int n=(int)(len<16?len:16);for(int i=0;i<n&&i<8;i++){unsigned char c=data[i];sig[i]=(c>=32&&c<=126)?(char)c:'.';}
-        char msg[520];snprintf(msg,sizeof(msg),"FULL IMAGE TEST FAILED\n\nURL:\n%s\n\nHTTP download succeeded.\nBytes: %lu\nHeader: %s\nDecoder rejected the downloaded image.\n\nPress X to continue.",url,(unsigned long)len,sig);
-        free(data);ui_message("FULL IMAGE TEST",msg);ui_wait_cross();return 0;
-    }
-    free(data);
-    diagnostic_fit_and_draw(pix,w,h);
-    ui_wait_cross();
-    image_free(pix);
-    return 1;
-}
-
 int reader_run(const Gallery *g){
     if(!g)return 0;GalleryInfo info;if(!gallery_detail_run(g->id,&info))return 0;
     int page=0,zoom=0,panx=0,pany=0,full=0,diagnostics=0;ui_wait_buttons_released();
