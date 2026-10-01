@@ -23,7 +23,7 @@
 #define SCREEN_W 480
 #define SCREEN_H 272
 #define FB_W 512
-#define MAX_GALLERIES 8
+#define MAX_GALLERIES 4
 #define TITLE_MAX 160
 #define PATH_MAX_NH 128
 #define CACHE_DIR "ms0:/PSP/GAME/NHPSP/cache"

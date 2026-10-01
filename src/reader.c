@@ -1,6 +1,5 @@
 #include "app.h"
 #include "font.h"
-#include <malloc.h>
 
 static unsigned int reader_now_ms(void){return (unsigned int)(sceKernelGetSystemTimeLow()/1000u);}
 static int scroll_offset(const char *s,int w,int scale){
@@ -31,14 +30,12 @@ static void draw_reader(const uint32_t *pix,int iw,int ih,int page,int total,int
     if(diagnostics){
         ui_fill_rect(0,250,480,22,0xE0000000);
         char d[112];
-        struct mallinfo mi=mallinfo();
-        size_t heap_total=(mi.arena>0)?(size_t)mi.arena:0;
-        size_t heap_used=(mi.uordblks>0)?(size_t)mi.uordblks:0;
-        size_t heap_free=(mi.fordblks>0)?(size_t)mi.fordblks:0;
-        snprintf(d,sizeof(d),"HEAP %.1f/%.1f MB F %.1f   DL %.1f KB/s",
-                 (double)heap_used/(1024.0*1024.0),
-                 (double)heap_total/(1024.0*1024.0),
-                 (double)heap_free/(1024.0*1024.0),
+        size_t free_ram=(size_t)sceKernelTotalFreeMemSize();
+        size_t total_ram=32u*1024u*1024u;
+        size_t used_ram=free_ram<total_ram ? total_ram-free_ram : 0;
+        snprintf(d,sizeof(d),"RAM %lu/%lu MB   DL %.1f KB/s",
+                 (unsigned long)(used_ram/(1024u*1024u)),
+                 (unsigned long)(total_ram/(1024u*1024u)),
                  http_current_download_kbps());
         font_draw(5,253,1,d,0xFFFFFFFF);
     }
