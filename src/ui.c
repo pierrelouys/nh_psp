@@ -21,7 +21,15 @@ void ui_clear(uint32_t color){uint32_t *fb=framebuffer();if(!fb)return;for(int y
 void ui_fill_rect(int x,int y,int w,int h,uint32_t color){uint32_t *fb=framebuffer();if(!fb||w<=0||h<=0)return;if(x<0){w+=x;x=0;}if(y<0){h+=y;y=0;}if(x+w>SCREEN_W)w=SCREEN_W-x;if(y+h>SCREEN_H)h=SCREEN_H-y;if(w<=0||h<=0)return;for(int yy=0;yy<h;yy++){uint32_t *row=fb+(y+yy)*FB_W+x;for(int xx=0;xx<w;xx++)row[xx]=color;}}
 void ui_draw_bitmap(const uint32_t *pixels,int pw,int ph,int x,int y,int w,int h){uint32_t *fb=framebuffer();if(!fb||!pixels||pw<=0||ph<=0||w<=0||h<=0)return;for(int dy=0;dy<h;dy++){int sy=(int)((long long)dy*ph/h),yy=y+dy;if(yy<0||yy>=SCREEN_H)continue;for(int dx=0;dx<w;dx++){int sx=(int)((long long)dx*pw/w),xx=x+dx;if(xx<0||xx>=SCREEN_W)continue;fb[yy*FB_W+xx]=pixels[sy*pw+sx];}}}
 void ui_draw_bitmap_crop(const uint32_t *pixels,int pw,int ph,int sx,int sy,int sw,int sh,int x,int y,int w,int h){uint32_t *fb=framebuffer();if(!fb||!pixels||sw<=0||sh<=0||w<=0||h<=0)return;for(int dy=0;dy<h;dy++){int srcy=sy+(int)((long long)dy*sh/h),yy=y+dy;if(srcy<0||srcy>=ph||yy<0||yy>=SCREEN_H)continue;for(int dx=0;dx<w;dx++){int srcx=sx+(int)((long long)dx*sw/w),xx=x+dx;if(srcx<0||srcx>=pw||xx<0||xx>=SCREEN_W)continue;fb[yy*FB_W+xx]=pixels[srcy*pw+srcx];}}}
-void ui_present(void){if(!g_draw_fb||!g_display_fb)return;font_flush(g_draw_fb,FB_W);sceKernelDcacheWritebackAll();sceDisplayWaitVblankStart();sceDisplaySetFrameBuf(g_draw_fb,FB_W,PSP_DISPLAY_PIXEL_FORMAT_8888,PSP_DISPLAY_SETBUF_NEXTFRAME);uint32_t *old=g_display_fb;g_display_fb=g_draw_fb;g_draw_fb=old;}
+void ui_present(void){
+    if(!g_draw_fb||!g_display_fb)return;
+    draw_status_overlay();
+    font_flush(g_draw_fb,FB_W);
+    sceKernelDcacheWritebackAll();
+    sceDisplayWaitVblankStart();
+    sceDisplaySetFrameBuf(g_draw_fb,FB_W,PSP_DISPLAY_PIXEL_FORMAT_8888,PSP_DISPLAY_SETBUF_NEXTFRAME);
+    uint32_t *old=g_display_fb;g_display_fb=g_draw_fb;g_draw_fb=old;
+}
 
 static int utf8_prev(const char *s,int end){int i=end-1;if(i<0)return 0;while(i>0&&((unsigned char)s[i]&0xC0)==0x80)i--;return i;}
 static void fit_ellipsis(char *out,size_t cap,const char *s,int maxw,int scale){
@@ -39,6 +47,28 @@ static int scroll_px_for(const char *s,int maxw,int scale){
 static void draw_title_cell(int x,int y,int w,int scale,const char *title,int selected){
     if(selected && font_width(scale,title)>w){font_draw_box_wrap(x,y,w,scale,title,0xFFFFFFFF,scroll_px_for(title,w,scale),28);}
     else{char b[192];fit_ellipsis(b,sizeof(b),title,w,scale);font_draw_box(x,y,w,scale,b,0xFFFFFFFF,0);}
+}
+
+static void draw_status_overlay(void){
+    if(!g_draw_fb) return;
+    size_t free_user=(size_t)pspSdkTotalFreeUserMemSize();
+    double dl=http_current_download_kbps();
+    char b[96];
+    snprintf(b,sizeof(b),"MEM %.1fM free  DL %.1fK/s",
+             (double)free_user/(1024.0*1024.0),dl);
+    ui_fill_rect(306,250,174,22,0xCC000000);
+    font_draw(310,253,1,b,0xFFFFFFFF);
+}
+
+void ui_status_refresh(void){
+    if(!g_draw_fb || !g_display_fb) return;
+    memcpy(g_draw_fb,g_display_fb,fb_bytes());
+    draw_status_overlay();
+    font_flush(g_draw_fb,FB_W);
+    sceKernelDcacheWritebackAll();
+    sceDisplayWaitVblankStart();
+    sceDisplaySetFrameBuf(g_draw_fb,FB_W,PSP_DISPLAY_PIXEL_FORMAT_8888,PSP_DISPLAY_SETBUF_NEXTFRAME);
+    uint32_t *old=g_display_fb;g_display_fb=g_draw_fb;g_draw_fb=old;
 }
 
 void ui_message(const char *title,const char *message){ui_clear(0xFF0F1014);font_draw_box(12,8,456,2,title,0xFFFFFFFF,0);int y=38;char line[96];const char *p=message?message:"";while(*p&&y<250){int n=0;while(p[n]&&p[n]!='\n'&&n<(int)sizeof(line)-1)n++;memcpy(line,p,(size_t)n);line[n]=0;char b[96];fit_ellipsis(b,sizeof(b),line,456,1);font_draw(12,y,1,b,0xFFFFFFFF);y+=15;p+=n;if(*p=='\n')p++;}ui_present();}
