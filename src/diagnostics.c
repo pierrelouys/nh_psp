@@ -54,7 +54,7 @@ static int show_file(const char *title, const char *path) {
     }
     ui_draw_bitmap(pix, w, h, (SCREEN_W-dw)/2, (SCREEN_H-dh)/2, dw, dh);
     font_draw(5, 5, 1, title, 0xFFFFFFFF);
-    font_draw(5, 263, 1, "TRIANGLE = BACK", 0xFFFFFFFF);
+    font_draw(5, 228, 1, "TRIANGLE = BACK", 0xFFFFFFFF);
     ui_present();
     image_free(pix);
     ui_wait_exit();
@@ -251,7 +251,7 @@ int diagnostics_run(void) {
             snprintf(line, sizeof(line), "%d  %s", i+1, test_name(i));
             font_draw(12, y, 1, line, 0xFFFFFFFF);
         }
-        font_draw(10, 260, 1, "X RUN   TRI NORMAL APP   D-PAD SELECT", 0xFFBBBBBB);
+        font_draw(10, 228, 1, "X RUN   TRI NORMAL APP   D-PAD SELECT", 0xFFBBBBBB);
         ui_present();
 
         int b = ui_poll();

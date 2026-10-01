@@ -63,7 +63,7 @@ void ui_fill_rect(int x, int y, int w, int h, uint32_t color);
 void ui_draw_bitmap(const uint32_t *pixels, int pw, int ph, int x, int y, int w, int h);
 void ui_draw_bitmap_crop(const uint32_t *pixels, int pw, int ph, int sx, int sy, int sw, int sh, int x, int y, int w, int h);
 void ui_present(void);
-void ui_status_refresh(void);
+void ui_status_tick(void);
 void font_draw(int x, int y, int scale, const char *s, uint32_t color);
 void font_draw_box(int x, int y, int w, int scale, const char *s, uint32_t color, int scroll_px);
 int font_width(int scale, const char *s);
@@ -97,6 +97,7 @@ int http_get_to_memory(const char *url, unsigned char **data, size_t *len, size_
 int http_tls_probe(const char *url, int verify, HttpInfo *info);
 double http_last_download_kbps(void);
 double http_current_download_kbps(void);
+int http_download_active(void);
 const char *http_last_error(void);
 const char *nh_last_error(void);
 void nh_log_page_error(const GalleryInfo *info, int page, const char *stage, const char *detail);
