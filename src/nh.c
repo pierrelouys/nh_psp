@@ -16,14 +16,25 @@ void nh_free_galleries(Gallery *g,int count){
     }
 }
 
-static const char *image_ext(char t){
-    switch(t){
-        case 'p': return "png";
-        case 'g': return "gif";
-        case 'w': return "webp";
-        case 'b': return "bmp";
-        default: return "jpg";
+static void append_page_log(const GalleryInfo *info, int page, const char *stage, const char *detail) {
+    FILE *fp=fopen("ms0:/PSP/GAME/NHPSP/errors.log","ab");
+    if(!fp)return;
+    const char *ext=(info && page>=0 && page<info->num_pages) ? info->page_exts[page] : "";
+    char url[256]; url[0]=0;
+    if(info && page>=0 && page<info->num_pages && ext && ext[0]) {
+        const char *host=(stage && strstr(stage,"thumbnail")) ? "t.nhentai.net" : "i.nhentai.net";
+        if(stage && strstr(stage,"thumbnail"))
+            snprintf(url,sizeof(url),"https://%s/galleries/%d/%dt.%s",host,info->media_id,page+1,ext);
+        else
+            snprintf(url,sizeof(url),"https://%s/galleries/%d/%d.%s",host,info->media_id,page+1,ext);
     }
+    fprintf(fp,"\n=== IMAGE ERROR ===\nGALLERY: %d\nPAGE: %d\nEXTENSION: %s\nURL: %s\nSTAGE: %s\nDETAIL: %s\n",
+            info?info->media_id:0,page+1,ext?ext:"",url,stage?stage:"",detail?detail:"");
+    fclose(fp);
+}
+
+void nh_log_page_error(const GalleryInfo *info, int page, const char *stage, const char *detail) {
+    append_page_log(info,page,stage,detail);
 }
 
 static int load_thumb_url(Gallery *g, const char *url){
@@ -45,19 +56,9 @@ static int load_thumb_ext(Gallery *g, const char *ext){
     return 0;
 }
 
-static int load_thumb_with_fallbacks(Gallery *g){
-    const char *primary = g->thumb_type ? image_ext(g->thumb_type) : NULL;
-    const char *fallbacks[] = { "jpg", "webp" };
-
-    /* 1. Exact format from API/URL. */
-    if(primary && load_thumb_ext(g,primary)) return 1;
-
-    /* 2. JPG, then 3. WebP. Never probe a long list of unrelated formats. */
-    for(int i=0;i<2;i++){
-        if(primary && strcmp(primary,fallbacks[i])==0) continue;
-        if(load_thumb_ext(g,fallbacks[i])) return 1;
-    }
-    return 0;
+static int load_thumb_exact(Gallery *g){
+    if(!g || !g->thumb_ext[0]) return 0;
+    return load_thumb_ext(g,g->thumb_ext);
 }
 
 
@@ -76,12 +77,12 @@ int nh_fetch_latest(int page,Gallery*out,int max){
     if(count<=0){seterr("API response did not contain galleries.");return 0;}
 
     for(int i=0;i<count;i++){
-        /* Exact API type first; if that fails, JPG; then WebP. */
-        int ok=load_thumb_with_fallbacks(&out[i]);
+        /* The API supplies the thumbnail type. Request exactly that format. */
+        int ok=load_thumb_exact(&out[i]);
         if(!ok){
             char msg[256];
-            snprintf(msg,sizeof(msg),"thumbnail gallery=%d type=%c url=%s",
-                     out[i].id,out[i].thumb_type?out[i].thumb_type:'?',out[i].thumb_url);
+            snprintf(msg,sizeof(msg),"thumbnail gallery=%d ext=%s url=%s",
+                     out[i].id,out[i].thumb_ext[0]?out[i].thumb_ext:"?",out[i].thumb_url);
             append_context("thumbnail",out[i].id,0,msg);
             out[i].thumb_pixels=NULL; out[i].thumb_w=out[i].thumb_h=0;
         }
@@ -105,42 +106,27 @@ int nh_fetch_gallery(int id,GalleryInfo*info){
     return ok;
 }
 
-static const char*page_ext(char t){if(t=='p')return"png";if(t=='g')return"gif";if(t=='w')return"webp";if(t=='b')return"bmp";if(t=='j')return"jpg";return NULL;}
-
 static int get_page_url(const GalleryInfo*info,int page,const char*ext,unsigned char**data,size_t*len){
     char url[256];long status=0;
-    if(!ext || !*ext) return 0;
+    if(!info||page<0||page>=info->num_pages||!ext||!*ext)return 0;
     snprintf(url,sizeof(url),"https://i.nhentai.net/galleries/%d/%d.%s",info->media_id,page+1,ext);
     int ok=http_get_to_memory(url,data,len,14*1024*1024,&status);
     if(!ok) append_context("page",info->media_id,page+1,url);
     return ok;
 }
 
-static int try_page_exts(const GalleryInfo *info,int page,const char *primary,unsigned char **data,size_t *len){
-    const char *fallbacks[]={"jpg","webp"};
-    if(primary && get_page_url(info,page,primary,data,len)) return 1;
-    for(int i=0;i<2;i++){
-        if(primary && strcmp(primary,fallbacks[i])==0) continue;
-        if(get_page_url(info,page,fallbacks[i],data,len)) return 1;
-    }
-    return 0;
-}
-
 int nh_download_page_thumb_memory(const GalleryInfo *info,int page,unsigned char **data,size_t *len){
     if(data)*data=NULL;if(len)*len=0;
     if(!info||page<0||page>=info->num_pages)return 0;
-    const char *primary=page_ext(info->page_types[page]);
-    char url[256]; long status=0;
-    if(primary){
-        snprintf(url,sizeof(url),"https://t.nhentai.net/galleries/%d/%dt.%s",info->media_id,page+1,primary);
-        if(http_get_to_memory(url,data,len,1024*1024,&status))return 1;
+    const char *ext=info->page_exts[page];
+    if(!ext[0]){
+        seterr("Gallery metadata has no image extension for this page.");
+        append_page_log(info,page,"metadata","pages[].path has no usable extension");
+        return 0;
     }
-    const char *fallbacks[]={"jpg","webp"};
-    for(int i=0;i<2;i++){
-        if(primary && strcmp(fallbacks[i],primary)==0)continue;
-        snprintf(url,sizeof(url),"https://t.nhentai.net/galleries/%d/%dt.%s",info->media_id,page+1,fallbacks[i]);
-        if(http_get_to_memory(url,data,len,1024*1024,&status))return 1;
-    }
+    char url[256];long status=0;
+    snprintf(url,sizeof(url),"https://t.nhentai.net/galleries/%d/%dt.%s",info->media_id,page+1,ext);
+    if(http_get_to_memory(url,data,len,1024*1024,&status))return 1;
     append_context("page-thumb",info->media_id,page+1,url);
     return 0;
 }
@@ -148,37 +134,25 @@ int nh_download_page_thumb_memory(const GalleryInfo *info,int page,unsigned char
 int nh_download_page_memory(const GalleryInfo*info,int page,unsigned char**data,size_t*len){
     if(data)*data=NULL;if(len)*len=0;
     if(!info||page<0||page>=info->num_pages)return 0;
-    const char *primary=page_ext(info->page_types[page]);
-    return try_page_exts(info,page,primary,data,len);
+    const char *ext=info->page_exts[page];
+    if(!ext[0]){
+        seterr("Gallery metadata has no image extension for this page.");
+        append_page_log(info,page,"metadata","pages[].path has no usable extension");
+        return 0;
+    }
+    return get_page_url(info,page,ext,data,len);
 }
 
 int nh_download_cover_memory(const GalleryInfo *info,unsigned char **data,size_t *len){
     if(data)*data=NULL;if(len)*len=0;if(!info||info->media_id<=0)return 0;
-    const char *primary=page_ext(info->cover_type?info->cover_type:'j');
-    const char *fallbacks[] = {"jpg","webp"};
-    char url[256]; long status=0;
-
-    /* Exact cover format from API first. */
-    snprintf(url,sizeof(url),"https://t.nhentai.net/galleries/%d/cover.%s",info->media_id,primary);
-    if(http_get_to_memory(url,data,len,1024*1024,&status)) return 1;
-
-    /* Then JPG, then WebP. */
-    for(int i=0;i<2;i++){
-        if(strcmp(fallbacks[i],primary)==0) continue;
-        snprintf(url,sizeof(url),"https://t.nhentai.net/galleries/%d/cover.%s",info->media_id,fallbacks[i]);
-        if(http_get_to_memory(url,data,len,1024*1024,&status)) return 1;
+    const char *ext=info->cover_ext;
+    if(!ext[0]){
+        seterr("Gallery metadata has no cover image extension.");
+        return 0;
     }
-
-    /* Some deployments expose only the thumbnail endpoint. Keep the same
-       exact-format -> JPG -> WebP order there as a final fallback. */
-    snprintf(url,sizeof(url),"https://t.nhentai.net/galleries/%d/thumb.%s",info->media_id,primary);
+    char url[256];long status=0;
+    snprintf(url,sizeof(url),"https://t.nhentai.net/galleries/%d/cover.%s",info->media_id,ext);
     if(http_get_to_memory(url,data,len,1024*1024,&status)) return 1;
-    for(int i=0;i<2;i++){
-        if(strcmp(fallbacks[i],primary)==0) continue;
-        snprintf(url,sizeof(url),"https://t.nhentai.net/galleries/%d/thumb.%s",info->media_id,fallbacks[i]);
-        if(http_get_to_memory(url,data,len,1024*1024,&status)) return 1;
-    }
-
     append_context("cover",info->media_id,0,url);
     return 0;
 }

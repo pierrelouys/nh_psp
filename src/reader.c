@@ -43,12 +43,18 @@ static void draw_reader(const uint32_t *pix,int iw,int ih,int page,int total,int
 }
 
 static int load_decoded_page_thumb(const GalleryInfo *info,int page,uint32_t **pix,int *w,int *h){
-    unsigned char *data=NULL;size_t len=0;if(!nh_download_page_thumb_memory(info,page,&data,&len))return 0;
-    int ok=image_load_memory(data,len,pix,w,h,0,0);free(data);return ok;
+    unsigned char *data=NULL;size_t len=0;
+    if(!nh_download_page_thumb_memory(info,page,&data,&len))return 0;
+    int ok=image_load_memory(data,len,pix,w,h,0,0);
+    if(!ok) nh_log_page_error(info,page,"thumbnail-decode","HTTP succeeded but image decoder rejected the downloaded bytes");
+    free(data);return ok;
 }
 static int load_decoded_page_full(const GalleryInfo *info,int page,uint32_t **pix,int *w,int *h){
-    unsigned char *data=NULL;size_t len=0;if(!nh_download_page_memory(info,page,&data,&len))return 0;
-    int ok=image_load_memory(data,len,pix,w,h,0,0);free(data);return ok;
+    unsigned char *data=NULL;size_t len=0;
+    if(!nh_download_page_memory(info,page,&data,&len))return 0;
+    int ok=image_load_memory(data,len,pix,w,h,0,0);
+    if(!ok) nh_log_page_error(info,page,"full-decode","HTTP succeeded but image decoder rejected the downloaded bytes");
+    free(data);return ok;
 }
 
 static void draw_gallery_detail(const GalleryInfo *info,const uint32_t *cover,int cw,int ch){
@@ -103,7 +109,7 @@ int reader_run(const Gallery *g){
                         ui_wait_buttons_released();
                         }
                     } else {
-                        ui_message("Full image", "Full-size download failed.\n\nCheck errors.log for the attempted formats.");
+                        ui_message("Full image", "Full-size image could not be displayed.\n\nThe API-specified format was requested.\nIf HTTP succeeded, the decoder failure is recorded in errors.log.");
                         ui_wait_buttons_released();
                     }
                 }

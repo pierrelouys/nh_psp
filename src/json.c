@@ -150,50 +150,41 @@ static const char *find_array(const char *begin, const char *end, const char *ke
     return p + 1;
 }
 
-static char url_extension_type(const char *url) {
-    if (!url) return 0;
-    const char *q = strrchr(url, '.');
-    if (!q || !q[1]) return 0;
-    if (q[1]=='j' && q[2]=='p' && q[3]=='g') return 'j';
-    if (q[1]=='p' && q[2]=='n' && q[3]=='g') return 'p';
-    if (q[1]=='g' && q[2]=='i' && q[3]=='f') return 'g';
-    if (q[1]=='w' && q[2]=='e' && q[3]=='b' && q[4]=='p') return 'w';
-    if (q[1]=='b' && q[2]=='m' && q[3]=='p') return 'b';
-    return 0;
-}
-
-static const char *image_ext_local(char t) {
-    switch (t) {
-        case 'p': return "png";
-        case 'g': return "gif";
-        case 'w': return "webp";
-        case 'b': return "bmp";
-        default: return "jpg";
-    }
-}
-
-static int parse_image_type_at(const char *object, const char *end, char *out_type) {
-    /* The API already gives us the real filenames.  Use the extension from
-       the image path instead of maintaining a separate type mapping. */
+static int json_image_extension_at(const char *object, const char *end, char *out, size_t cap) {
     char path[256];
-    if(json_string_range(object,end,"path",path,sizeof(path))) {
-        char t=url_extension_type(path);
-        if(t) {
-            *out_type=t;
-            return 1;
+    if (!out || cap < 4) return 0;
+    out[0] = 0;
+    if (json_string_range(object, end, "path", path, sizeof(path)) ||
+        json_string_range(object, end, "thumbnail", path, sizeof(path)) ||
+        json_string_range(object, end, "s", path, sizeof(path)) ||
+        json_string_range(object, end, "url", path, sizeof(path))) {
+        const char *q = strrchr(path, '.');
+        if (!q || !q[1]) return 0;
+        ++q;
+        if (strlen(q) >= cap) return 0;
+        for (size_t i = 0; q[i]; ++i) {
+            char c = (char)tolower((unsigned char)q[i]);
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) return 0;
+            out[i] = c; out[i + 1] = 0;
         }
+        return out[0] != 0;
     }
-
-    /* Keep thumbnail as a fallback for response shapes that only expose the
-       thumbnail filename. Its extension identifies the same image format. */
-    if(json_string_range(object,end,"thumbnail",path,sizeof(path))) {
-        char t=url_extension_type(path);
-        if(t) {
-            *out_type=t;
-            return 1;
+    /* List responses can expose only images.thumbnail.t. This is the API's
+       explicit type, not a guessed network fallback. */
+    char t[8];
+    if (json_string_range(object, end, "t", t, sizeof(t)) && t[0] && !t[1]) {
+        const char *ext = NULL;
+        switch (t[0]) {
+            case 'j': ext = "jpg"; break;
+            case 'p': ext = "png"; break;
+            case 'g': ext = "gif"; break;
+            case 'w': ext = "webp"; break;
+            case 'b': ext = "bmp"; break;
+            default: return 0;
         }
+        snprintf(out, cap, "%s", ext);
+        return 1;
     }
-
     return 0;
 }
 
@@ -232,12 +223,12 @@ static int parse_gallery_object(const char *begin, const char *end, Gallery *g) 
         if(tv && *tv=='{'){
             const char *te=object_end(tv,end);
             if(te){
-                char t=0;
-                if(parse_image_type_at(tv,te,&t)) g->thumb_type=t;
+                char ext[5]={0};
+                if(json_image_extension_at(tv,te,ext,sizeof(ext))) { snprintf(g->thumb_ext,sizeof(g->thumb_ext),"%s",ext); g->thumb_type=(char)(ext[0]); }
                 json_string_range(tv,te,"s",g->thumb_url,sizeof(g->thumb_url));
                 if(!g->thumb_url[0]) json_string_range(tv,te,"url",g->thumb_url,sizeof(g->thumb_url));
                 if(!g->thumb_url[0]) json_string_range(tv,te,"path",g->thumb_url,sizeof(g->thumb_url));
-                if(!g->thumb_type) g->thumb_type=url_extension_type(g->thumb_url);
+                if(!g->thumb_ext[0]) { const char *q=strrchr(g->thumb_url,'.'); if(q && q[1] && strlen(q+1)<sizeof(g->thumb_ext)) snprintf(g->thumb_ext,sizeof(g->thumb_ext),"%s",q+1); }
             }
         }
     }
@@ -252,25 +243,23 @@ static int parse_gallery_object(const char *begin, const char *end, Gallery *g) 
             if(thumb2 && *thumb2=='{'){
                 const char *te=object_end(thumb2,ie);
                 if(te){
-                    char t=0;
-                    if(parse_image_type_at(thumb2,te,&t)) g->thumb_type=t;
+                    char ext[5]={0};
+                    if(json_image_extension_at(thumb2,te,ext,sizeof(ext))) { snprintf(g->thumb_ext,sizeof(g->thumb_ext),"%s",ext); g->thumb_type=(char)(ext[0]); }
                     if(!g->thumb_url[0]) json_string_range(thumb2,te,"s",g->thumb_url,sizeof(g->thumb_url));
                     if(!g->thumb_url[0]) json_string_range(thumb2,te,"url",g->thumb_url,sizeof(g->thumb_url));
-                    if(!g->thumb_type) g->thumb_type=url_extension_type(g->thumb_url);
+                    if(!g->thumb_ext[0]) { const char *q=strrchr(g->thumb_url,'.'); if(q && q[1] && strlen(q+1)<sizeof(g->thumb_ext)) snprintf(g->thumb_ext,sizeof(g->thumb_ext),"%s",q+1); }
                 }
             }
         }
     }
 
-    /* If the API gave us an actual thumbnail URL, trust its extension. */
-    if(!g->thumb_type) g->thumb_type=url_extension_type(g->thumb_url);
-
-    /* Build the canonical thumbnail URL from the authoritative type. */
-    if(g->media_id>0 && g->thumb_type){
-        snprintf(g->thumb_url,sizeof(g->thumb_url),
-                 "https://t.nhentai.net/galleries/%d/thumb.%s",
-                 g->media_id,image_ext_local(g->thumb_type));
+    /* If an actual thumbnail URL/path was supplied, its extension wins. */
+    if(!g->thumb_ext[0]) {
+        const char *q=strrchr(g->thumb_url,'.');
+        if(q && q[1] && strlen(q+1)<sizeof(g->thumb_ext)) snprintf(g->thumb_ext,sizeof(g->thumb_ext),"%s",q+1);
     }
+    if(g->media_id>0 && g->thumb_ext[0])
+        snprintf(g->thumb_url,sizeof(g->thumb_url),"https://t.nhentai.net/galleries/%d/thumb.%s",g->media_id,g->thumb_ext);
 
     return g->id>0 && g->media_id>0;
 }
@@ -316,73 +305,58 @@ int json_parse_gallery(const char *json, GalleryInfo *info) {
     }
     if (!info->title[0]) json_string_range(json, end, "english_title", info->title, sizeof(info->title));
 
-    /*
-     * Parse image metadata from the gallery response. Depending on the API
-     * response shape, page types are either in images.pages[].t or in the
-     * page object's path (pages[].path). In both cases the API value is
-     * authoritative: j=jpg, p=png, g=gif, w=webp, b=bmp.
-     */
-    const char *images_key=find_key(json,end,"images");
-    const char *images=images_key ? find_key_value(images_key,end,"images") : NULL;
-    const char *ie=(images && *images=='{') ? object_end(images,end) : NULL;
-
-    if(images && ie){
-        const char *pages=find_key_value(images,ie,"pages");
-        if(pages && *pages=='['){
-            const char *p=pages+1;
-            int i=0;
-            while(p<ie && i<(int)sizeof(info->page_types)-1){
-                while(p<ie && *p!='{' && *p!=']') ++p;
-                if(p>=ie || *p==']') break;
-                const char *e=object_end(p,ie);
-                if(!e) break;
-                char t=0;
-                if(parse_image_type_at(p,e,&t) && t) info->page_types[i++]=t;
-                else info->page_types[i++]='?';
-                p=e;
-            }
-            info->page_types[i]=0;
-            if(info->num_pages<=0) info->num_pages=i;
+    /* The current gallery API exposes the concrete image filename in
+       pages[].path. Extract its extension and use that exact extension for
+       both the thumbnail and full-size request. */
+    const char *pages=find_key_value(json,end,"pages");
+    if(pages && *pages=='['){
+        const char *p=pages+1; int i=0;
+        while(p<end && i<(int)(sizeof(info->page_exts)/sizeof(info->page_exts[0]))){
+            while(p<end && *p!='{' && *p!=']') ++p;
+            if(p>=end || *p==']') break;
+            const char *e=object_end(p,end); if(!e) break;
+            char ext[5]={0};
+            if(json_image_extension_at(p,e,ext,sizeof(ext)))
+                snprintf(info->page_exts[i],sizeof(info->page_exts[i]),"%s",ext);
+            ++i; p=e;
         }
-
-        const char *cover=find_key_value(images,ie,"cover");
-        if(cover && *cover=='{'){
-            const char *ce=object_end(cover,ie);
-            if(ce){
-                char t=0;
-                if(parse_image_type_at(cover,ce,&t) && t) info->cover_type=t;
-            }
-        }
-        if(!info->cover_type && info->page_types[0])
-            info->cover_type=info->page_types[0];
+        if(info->num_pages<=0) info->num_pages=i;
     }
 
-    /* Some /api/v2/gallery responses (including the response currently
-       returned by nhentai.net) expose the pages array at the top level:
-         "pages":[{"number":1,"path":"galleries/.../1.png",...}, ...]
-       If the images.pages form above was absent, derive each page type from
-       that API-provided path.  Never turn a missing type into JPG here. */
-    if(!info->page_types[0]){
-        const char *pages=find_key_value(json,end,"pages");
-        if(pages && *pages=='['){
-            const char *p=pages+1;
-            int i=0;
-            while(p<end && i<(int)sizeof(info->page_types)-1){
-                while(p<end && *p!='{' && *p!=']') ++p;
-                if(p>=end || *p==']') break;
-                const char *e=object_end(p,end);
-                if(!e) break;
-                char t=0;
-                if(parse_image_type_at(p,e,&t) && t) info->page_types[i++]=t;
-                else info->page_types[i++]='?';
-                p=e;
+    /* Compatibility with the older nested images.pages representation. */
+    if(!info->page_exts[0][0]){
+        const char *images_key=find_key(json,end,"images");
+        const char *images=images_key ? find_key_value(images_key,end,"images") : NULL;
+        const char *ie=(images && *images=='{') ? object_end(images,end) : NULL;
+        if(images && ie){
+            const char *ipages=find_key_value(images,ie,"pages");
+            if(ipages && *ipages=='['){
+                const char *p=ipages+1; int i=0;
+                while(p<ie && i<(int)(sizeof(info->page_exts)/sizeof(info->page_exts[0]))){
+                    while(p<ie && *p!='{' && *p!=']') ++p;
+                    if(p>=ie || *p==']') break;
+                    const char *e=object_end(p,ie); if(!e) break;
+                    char ext[5]={0};
+                    if(json_image_extension_at(p,e,ext,sizeof(ext)))
+                        snprintf(info->page_exts[i],sizeof(info->page_exts[i]),"%s",ext);
+                    ++i; p=e;
+                }
+                if(info->num_pages<=0) info->num_pages=i;
             }
-            info->page_types[i]=0;
-            if(info->num_pages<=0) info->num_pages=i;
-            if(!info->cover_type && info->page_types[0])
-                info->cover_type=info->page_types[0];
         }
     }
+
+    /* Cover has its own concrete filename in the same API response. */
+    const char *cover_key=find_key(json,end,"cover");
+    if(cover_key){
+        const char *cv=find_key_value(cover_key,end,"cover");
+        if(cv && *cv=='{'){
+            const char *ce=object_end(cv,end);
+            if(ce) json_image_extension_at(cv,ce,info->cover_ext,sizeof(info->cover_ext));
+        }
+    }
+    if(!info->cover_ext[0] && info->page_exts[0][0])
+        snprintf(info->cover_ext,sizeof(info->cover_ext),"%s",info->page_exts[0]);
 
     if(info->num_pages<=0) return 0;
     return info->media_id>0;

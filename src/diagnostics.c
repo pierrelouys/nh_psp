@@ -134,7 +134,7 @@ static int test_nh_gallery(void) {
     }
     char msg[500];
     snprintf(msg, sizeof(msg), "PASS\n\nGALLERY: 336479\nMEDIA: %d\nPAGES: %d\nPAGE TYPES: %.80s\n\nTriangle = back",
-             info.media_id, info.num_pages, info.page_types);
+             info.media_id, info.num_pages, info.page_exts);
     ui_message("NH 336479", msg);
     ui_wait_exit();
     return 1;
@@ -161,7 +161,7 @@ static int test_nh_page6(void) {
         ui_wait_exit();
         return 0;
     }
-    const char *ext = info.page_types[5] == 'p' ? "png" : (info.page_types[5] == 'g' ? "gif" : "jpg");
+    const char *ext = info.page_exts[5];
     char path[128];
     snprintf(path, sizeof(path), CACHE_DIR "/page_6.%s", ext);
     return show_file("NH 336479 PAGE 6", path);
@@ -199,13 +199,13 @@ static int test_direct_image(void) {
     }
 
     char path[128];
-    const char *ext = info.page_types[0] == 'p' ? "png" : (info.page_types[0] == 'g' ? "gif" : "jpg");
+    const char *ext = info.page_exts[0];
     snprintf(path, sizeof(path), CACHE_DIR "/page_0.%s", ext);
     ui_message("DIRECT IMAGE", "DOWNLOADING PAGE 1...\n\nUses the media_id and page type returned by the API.\nTLS verification remains ON.");
     if (!nh_download_page(&info, 0, 0)) {
         char msg[700];
         snprintf(msg, sizeof(msg), "FAILED\n\nGALLERY ID: 336479\nMEDIA ID: %d\nPAGE TYPE: %c\n\n%s\n\nTRACE: ms0:/PSP/GAME/NHPSP/cache/curl-trace.log\n\nTriangle = back",
-                 info.media_id, info.page_types[0] ? info.page_types[0] : 'j', nh_last_error());
+                 info.media_id, info.page_exts[0][0] ? info.page_exts[0] : "?", nh_last_error());
         ui_message("DIRECT IMAGE", msg);
         ui_wait_exit();
         return 0;

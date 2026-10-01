@@ -35,6 +35,7 @@ typedef struct {
     char thumb_path[PATH_MAX_NH];
     char thumb_url[256];
     char thumb_type;
+    char thumb_ext[5];
     uint32_t *thumb_pixels;
     int thumb_w, thumb_h;
 } Gallery;
@@ -43,8 +44,8 @@ typedef struct {
     int num_pages;
     int media_id;
     char title[TITLE_MAX];
-    char page_types[512];
-    char cover_type;
+    char page_exts[512][5];
+    char cover_ext[5];
 } GalleryInfo;
 
 int ui_init(void);
@@ -95,6 +96,7 @@ double http_last_download_kbps(void);
 double http_current_download_kbps(void);
 const char *http_last_error(void);
 const char *nh_last_error(void);
+void nh_log_page_error(const GalleryInfo *info, int page, const char *stage, const char *detail);
 
 int nh_fetch_latest(int page, Gallery *out, int max);
 int nh_fetch_gallery(int id, GalleryInfo *info);
