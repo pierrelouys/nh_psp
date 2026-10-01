@@ -70,8 +70,8 @@ int font_width(int scale, const char *s);
 
 int image_load_fit(const char *path, uint32_t **pixels, int *w, int *h);
 int image_load_memory(const unsigned char *data, size_t len, uint32_t **pixels, int *w, int *h, int max_w, int max_h);
-const char *image_last_error(void);
 void image_free(uint32_t *pixels);
+int reader_full_test(int gallery_id, int page);
 
 typedef struct {
     CURLcode curl_code;

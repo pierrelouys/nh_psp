@@ -101,6 +101,10 @@ int main(int argc, char **argv) {
         ui_wait_exit(); ui_shutdown(); sceKernelExitGame(); return 0;
     }
 
+    /* Diagnostic build: gallery 4220912, page 7. The extension is still
+       taken from the live API metadata; no image type is hardcoded. */
+    reader_full_test(4220912, 6);
+
     normal_app();
 
     http_shutdown();

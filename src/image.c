@@ -5,10 +5,6 @@
 #include <setjmp.h>
 #include "../third_party/tiny_webp.h"
 
-static char g_image_error[160];
-static void image_err(const char *s){snprintf(g_image_error,sizeof(g_image_error),"%s",s?s:"unknown image error");}
-const char *image_last_error(void){return g_image_error[0]?g_image_error:"unknown image error";}
-
 typedef struct { const unsigned char *p; size_t len, pos; } PngMem;
 static jmp_buf g_jpeg_jmp;
 static void jpeg_error_exit(j_common_ptr cinfo) { (void)cinfo; longjmp(g_jpeg_jmp, 1); }
@@ -54,68 +50,55 @@ static uint32_t *load_png_mem(const unsigned char *data,size_t len,int*outw,int*
 
 
 static uint32_t *load_webp_mem(const unsigned char *data,size_t len,int*outw,int*outh,int max_w,int max_h){
-    if(len<16 || memcmp(data,"RIFF",4)!=0 || memcmp(data+8,"WEBP",4)!=0){image_err("webp header not recognized");return NULL;}
-    if(len<21 || memcmp(data+12,"VP8 ",4)!=0){image_err("webp is not a lossy VP8 image");return NULL;}
-
-    int ww=0,hh=0,lossless=0,alpha=0;
-    if(!twp_get_info_from_memory((void*)data,(int)len,&ww,&hh,&lossless,&alpha)){
-        image_err("webp info parser rejected the file");return NULL;
-    }
-    if(lossless){image_err("webp is lossless; decoder path only supports lossy VP8");return NULL;}
-
-    int dw=ww,dh=hh;
-    /* This is the decoder call used by the previously working full-size path:
-       do not skip the WebP loop filter. */
-    unsigned char *rgba=twp_read_from_memory((void*)data,(int)len,&dw,&dh,twp_FORMAT_RGBA,0);
-    if(!rgba){
-        unsigned long free_ram=(unsigned long)sceKernelTotalFreeMemSize();
-        char e[160];snprintf(e,sizeof(e),"webp VP8 decode failed (%dx%d, %lu KB free)",ww,hh,free_ram/1024UL);
-        image_err(e);return NULL;
-    }
-
-    int step=1;
-    if(max_w>0&&max_h>0)while((dw/step>max_w||dh/step>max_h)&&step<8)step*=2;
-    while(((unsigned long long)dw*dh)/((unsigned long long)step*step)>2400000ULL&&step<8)step*=2;
-    int rw=dw/step;if(rw<1)rw=1;int rh=dh/step;if(rh<1)rh=1;
-
-    /* Keep the decoder buffer intact and copy into a separate final buffer.
-       The previous revisions did this, and it avoids overlapping reads/writes
-       when a full-size image needs downsampling. */
-    uint32_t *out=(uint32_t*)malloc((size_t)rw*(size_t)rh*4);
-    if(!out){free(rgba);image_err("not enough memory for decoded WebP output");return NULL;}
-    for(int y=0;y<rh;y++){
-        int sy=y*step;if(sy>=dh)sy=dh-1;
-        for(int x=0;x<rw;x++){
-            int sx=x*step;if(sx>=dw)sx=dw-1;
-            const unsigned char *q=rgba+((size_t)sy*(size_t)dw+(size_t)sx)*4;
-            out[(size_t)y*(size_t)rw+x]=((uint32_t)q[3]<<24)|((uint32_t)q[2]<<16)|((uint32_t)q[1]<<8)|q[0];
+    if(len<16 || memcmp(data,"RIFF",4)!=0 || memcmp(data+8,"WEBP",4)!=0) return NULL;
+    if(len<21 || memcmp(data+12,"VP8 ",4)!=0) return NULL; /* lossy VP8 only */
+    int w=0,h=0,lossless=0,alpha=0;
+    if(!twp_get_info_from_memory((void*)data,(int)len,&w,&h,&lossless,&alpha)) return NULL;
+    if(lossless) return NULL;
+    if(w<=0||h<=0 || (unsigned long)w*(unsigned long)h>2400000UL) return NULL;
+    int dw=w,dh=h;
+    /* WebP pages are normally ~1280x1800 and fit this budget.  For a larger
+       source, decode is refused rather than allocating an unsafe full-size buffer. */
+    (void)max_w; (void)max_h;
+    unsigned char *rgba=twp_read_from_memory((void*)data,(int)len,&dw,&dh,twp_FORMAT_RGBA,twp_FLAG_SKIP_LOOP_FILTER);
+    if(!rgba) return NULL;
+    uint32_t *pix=(uint32_t*)malloc((size_t)dw*(size_t)dh*4);
+    if(!pix){free(rgba);return NULL;}
+    for(int y=0;y<dh;y++){
+        for(int x=0;x<dw;x++){
+            const unsigned char *q=rgba+((size_t)y*(size_t)dw+(size_t)x)*4;
+            pix[(size_t)y*(size_t)dw+x]=0xFF000000u|((uint32_t)q[2]<<16)|((uint32_t)q[1]<<8)|q[0];
         }
     }
-    free(rgba);
-    *outw=rw;*outh=rh;image_err("ok");return out;
+    free(rgba); *outw=dw; *outh=dh; return pix;
 }
 
 static int read_file(const char *path,unsigned char**data,size_t*len){FILE*fp=fopen(path,"rb");if(!fp)return 0;fseek(fp,0,SEEK_END);long n=ftell(fp);fseek(fp,0,SEEK_SET);if(n<=0||n>14*1024*1024){fclose(fp);return 0;}unsigned char*p=(unsigned char*)malloc((size_t)n);if(!p){fclose(fp);return 0;}if(fread(p,1,(size_t)n,fp)!=(size_t)n){free(p);fclose(fp);return 0;}fclose(fp);*data=p;*len=(size_t)n;return 1;}
 
 int image_load_memory(const unsigned char *data,size_t len,uint32_t**pixels,int*w,int*h,int max_w,int max_h){
-    *pixels=NULL;*w=*h=0;image_err("no image data");
-    if(!data||!len)return 0;
-    if(len>=2&&data[0]==0xFF&&data[1]==0xD8){
-        *pixels=load_jpeg_mem(data,len,w,h,max_w,max_h);
-        if(!*pixels)image_err("JPEG decoder rejected the bytes");
-        return *pixels!=NULL;
-    }
-    if(len>=8&&!png_sig_cmp(data,0,8)){
-        *pixels=load_png_mem(data,len,w,h,max_w,max_h);
-        if(!*pixels)image_err("PNG decoder rejected the bytes");
-        return *pixels!=NULL;
-    }
+    *pixels=NULL;*w=*h=0;if(!data||!len)return 0;
+    if(len>=2&&data[0]==0xFF&&data[1]==0xD8){*pixels=load_jpeg_mem(data,len,w,h,max_w,max_h);return *pixels!=NULL;}
+    if(len>=8&&!png_sig_cmp(data,0,8)){*pixels=load_png_mem(data,len,w,h,max_w,max_h);return *pixels!=NULL;}
+
+    /* Simple lossy WebP: RIFF .... WEBP / VP8 .
+     * tiny-webp returns RGBA. Convert to the same PSP framebuffer word
+     * layout used by the existing JPEG/PNG paths.  Do not write WebP data
+     * to the Memory Stick; the input and decoded pixels remain in RAM.
+     */
     if(len>=16 && memcmp(data,"RIFF",4)==0 && memcmp(data+8,"WEBP",4)==0){
-        *pixels=load_webp_mem(data,len,w,h,max_w,max_h);
-        return *pixels!=NULL;
+        int ww=0,hh=0,lossless=0,alpha=0;
+        if(!twp_get_info_from_memory((void*)data,(int)len,&ww,&hh,&lossless,&alpha) || lossless) return 0;
+        unsigned char *rgba=twp_read_from_memory((void*)data,(int)len,&ww,&hh,twp_FORMAT_RGBA,0);
+        if(!rgba)return 0;
+        int step=1;
+        if(max_w>0&&max_h>0)while((ww/step>max_w||hh/step>max_h)&&step<8)step*=2;
+        while(((unsigned long long)ww*hh)/((unsigned long long)step*step)>2400000ULL&&step<8)step*=2;
+        int rw=ww/step;if(rw<1)rw=1;int rh=hh/step;if(rh<1)rh=1;
+        uint32_t *out=(uint32_t*)malloc((size_t)rw*rh*4);
+        if(!out){free(rgba);return 0;}
+        for(int y=0;y<rh;y++){int sy=y*step;if(sy>=hh)sy=hh-1;for(int x=0;x<rw;x++){int sx=x*step;if(sx>=ww)sx=ww-1;const unsigned char*q=rgba+((size_t)sy*ww+sx)*4;out[(size_t)y*rw+x]=((uint32_t)q[3]<<24)|((uint32_t)q[2]<<16)|((uint32_t)q[1]<<8)|q[0];}}
+        free(rgba);*pixels=out;*w=rw;*h=rh;return 1;
     }
-    image_err("unknown image signature");
-    image_err("unknown/unsupported image format");
     return 0;
 }
 
