@@ -43,18 +43,36 @@ static void draw_reader(const uint32_t *pix,int iw,int ih,int page,int total,int
 }
 
 static int load_decoded_page_thumb(const GalleryInfo *info,int page,uint32_t **pix,int *w,int *h){
+    char d[256];
+    nh_log_page_step(info,page,"thumbnail-open-start","begin page thumbnail open");
+    snprintf(d,sizeof(d),"extension=%s",info->page_exts[page]);
+    nh_log_page_step(info,page,"thumbnail-metadata","using API-derived extension");
+    nh_log_page_step(info,page,"thumbnail-request","requesting t.nhentai page thumbnail");
     unsigned char *data=NULL;size_t len=0;
-    if(!nh_download_page_thumb_memory(info,page,&data,&len))return 0;
+    if(!nh_download_page_thumb_memory(info,page,&data,&len)){nh_log_page_step(info,page,"thumbnail-open-failure","HTTP/download stage failed");return 0;}
+    snprintf(d,sizeof(d),"bytes=%lu signature=%s",(unsigned long)len,image_detect_type(data,len));
+    nh_log_page_step(info,page,"thumbnail-buffer","downloaded bytes inspected");
+    nh_log_page_step(info,page,"thumbnail-decode-start","calling image_load_memory");
     int ok=image_load_memory(data,len,pix,w,h,0,0);
-    if(!ok) nh_log_page_error(info,page,"thumbnail-decode","HTTP succeeded but image decoder rejected the downloaded bytes");
-    free(data);return ok;
+    if(ok){snprintf(d,sizeof(d),"decoder=success width=%d height=%d",*w,*h);nh_log_page_step(info,page,"thumbnail-decode-success",d);}
+    else {snprintf(d,sizeof(d),"decoder=failure reason=%s",image_last_error());nh_log_page_step(info,page,"thumbnail-decode-failure",d);nh_log_page_error(info,page,"thumbnail-decode",image_last_error());}
+    free(data);nh_log_page_step(info,page,ok?"thumbnail-open-success":"thumbnail-open-failure",ok?"thumbnail ready for display":"thumbnail could not be decoded");return ok;
 }
 static int load_decoded_page_full(const GalleryInfo *info,int page,uint32_t **pix,int *w,int *h){
+    char d[256];
+    nh_log_page_step(info,page,"full-open-start","begin full-size image open");
+    snprintf(d,sizeof(d),"extension=%s",info->page_exts[page]);
+    nh_log_page_step(info,page,"full-metadata","using API-derived extension");
+    nh_log_page_step(info,page,"full-request","requesting i.nhentai full-size image");
     unsigned char *data=NULL;size_t len=0;
-    if(!nh_download_page_memory(info,page,&data,&len))return 0;
+    if(!nh_download_page_memory(info,page,&data,&len)){nh_log_page_step(info,page,"full-open-failure","HTTP/download stage failed");return 0;}
+    snprintf(d,sizeof(d),"bytes=%lu signature=%s",(unsigned long)len,image_detect_type(data,len));
+    nh_log_page_step(info,page,"full-buffer","downloaded bytes inspected");
+    nh_log_page_step(info,page,"full-decode-start","calling image_load_memory");
     int ok=image_load_memory(data,len,pix,w,h,0,0);
-    if(!ok) nh_log_page_error(info,page,"full-decode","HTTP succeeded but image decoder rejected the downloaded bytes");
-    free(data);return ok;
+    if(ok){snprintf(d,sizeof(d),"decoder=success width=%d height=%d",*w,*h);nh_log_page_step(info,page,"full-decode-success",d);}
+    else {snprintf(d,sizeof(d),"decoder=failure reason=%s",image_last_error());nh_log_page_step(info,page,"full-decode-failure",d);nh_log_page_error(info,page,"full-decode",image_last_error());}
+    free(data);nh_log_page_step(info,page,ok?"full-open-success":"full-open-failure",ok?"full image decoded":"full image could not be decoded");return ok;
 }
 
 static void draw_gallery_detail(const GalleryInfo *info,const uint32_t *cover,int cw,int ch){
@@ -97,19 +115,23 @@ int reader_run(const Gallery *g){
             if(pressed&PSP_CTRL_RTRIGGER){if(page+1<info.num_pages){image_free(pix);page++;zoom=0;panx=pany=0;full=0;break;}}
             if(pressed&PSP_CTRL_SQUARE){
                 if(!full){
+                    nh_log_page_step(&info,page,"full-ui-request","Square pressed; beginning full-size load");
                     uint32_t *fullpix=NULL;int fw=0,fh=0;ui_message(info.title[0]?info.title:"Gallery","Loading full image...");
                     if(load_decoded_page_full(&info,page,&fullpix,&fw,&fh)){
                         if(fw>iw || fh>ih){
                             image_free(pix); pix=fullpix; iw=fw; ih=fh; full=1; zoom=4; panx=pany=0;
+                            {char d[128];snprintf(d,sizeof(d),"full image installed width=%d height=%d",fw,fh);nh_log_page_step(&info,page,"full-ui-success",d);}
                         } else {
                             /* A successful full endpoint must still be larger than the thumbnail.
                                Do not silently replace the viewer with the same thumbnail. */
                             image_free(fullpix);
-                            ui_message("Full image", "Full-size image was not larger than the thumbnail.\n\nCheck errors.log for the attempted formats.");
+                            nh_log_page_step(&info,page,"full-ui-reject","decoded full image was not larger than thumbnail");
+                            ui_message("Full image", "Full-size image was decoded but was not larger than the thumbnail.\n\nSee errors.log for the full trace.");
                         ui_wait_buttons_released();
                         }
                     } else {
-                        ui_message("Full image", "Full-size image could not be displayed.\n\nThe API-specified format was requested.\nIf HTTP succeeded, the decoder failure is recorded in errors.log.");
+                        nh_log_page_step(&info,page,"full-ui-failure","full-size open pipeline failed; see preceding TRACE entries");
+                        ui_message("Full image", "Full-size image could not be displayed.\n\nSee errors.log for the complete open trace.");
                         ui_wait_buttons_released();
                     }
                 }

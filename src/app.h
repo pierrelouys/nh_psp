@@ -70,7 +70,6 @@ int font_width(int scale, const char *s);
 int image_load_fit(const char *path, uint32_t **pixels, int *w, int *h);
 int image_load_memory(const unsigned char *data, size_t len, uint32_t **pixels, int *w, int *h, int max_w, int max_h);
 void image_free(uint32_t *pixels);
-const char *image_last_error(void);
 
 typedef struct {
     CURLcode curl_code;
@@ -80,9 +79,6 @@ typedef struct {
     char primary_ip[64];
     char local_ip[64];
     char error[CURL_ERROR_SIZE];
-    char effective_url[256];
-    char content_type[128];
-    size_t downloaded_bytes;
     char cert_subject[192];
     char cert_issuer[192];
     char cert_start[96];
@@ -95,13 +91,13 @@ void http_shutdown(void);
 int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes, long timeout_sec, HttpInfo *info);
 int http_get_to_file(const char *url, const char *path, long *status);
 int http_get_to_memory(const char *url, unsigned char **data, size_t *len, size_t max_bytes, long *status);
-int http_get_to_memory_ex(const char *url, unsigned char **data, size_t *len, size_t max_bytes, long timeout_sec, HttpInfo *info);
 int http_tls_probe(const char *url, int verify, HttpInfo *info);
 double http_last_download_kbps(void);
 double http_current_download_kbps(void);
 const char *http_last_error(void);
 const char *nh_last_error(void);
 void nh_log_page_error(const GalleryInfo *info, int page, const char *stage, const char *detail);
+void nh_log_page_step(const GalleryInfo *info, int page, const char *stage, const char *detail);
 
 int nh_fetch_latest(int page, Gallery *out, int max);
 int nh_fetch_gallery(int id, GalleryInfo *info);
@@ -113,7 +109,6 @@ void nh_free_galleries(Gallery *g, int count);
 
 int reader_run(const Gallery *g);
 int diagnostics_run(void);
-int diagnostics_direct_webp(void);
 
 extern const unsigned char nh_ca_bundle[];
 extern const size_t nh_ca_bundle_len;

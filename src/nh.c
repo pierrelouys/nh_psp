@@ -9,6 +9,14 @@ static void append_context(const char *kind,int gallery,int page,const char *url
     fprintf(fp,"CONTEXT: %s gallery=%d page=%d url=%s\n",kind?kind:"",gallery,page,url?url:""); fclose(fp);
 }
 
+void nh_log_page_step(const GalleryInfo *info, int page, const char *stage, const char *detail) {
+    FILE *fp=fopen("ms0:/PSP/GAME/NHPSP/errors.log","ab"); if(!fp)return;
+    const char *ext=(info && page>=0 && page<info->num_pages) ? info->page_exts[page] : "";
+    fprintf(fp,"TRACE: gallery=%d page=%d ext=%s stage=%s detail=%s\n",
+            info?info->media_id:0,page+1,ext?ext:"",stage?stage:"",detail?detail:"");
+    fclose(fp);
+}
+
 void nh_free_galleries(Gallery *g,int count){
     if(!g)return;
     for(int i=0;i<count;i++){
@@ -109,27 +117,24 @@ int nh_fetch_gallery(int id,GalleryInfo*info){
 
 static int get_page_url(const GalleryInfo*info,int page,const char*ext,unsigned char**data,size_t*len){
     char url[256];long status=0;
-    if(!info||page<0||page>=info->num_pages||!ext||!*ext)return 0;
+    if(!info||page<0||page>=info->num_pages||!ext||!*ext){seterr("invalid page URL arguments");return 0;}
     snprintf(url,sizeof(url),"https://i.nhentai.net/galleries/%d/%d.%s",info->media_id,page+1,ext);
+    { char d[320]; snprintf(d,sizeof(d),"url=%s",url); nh_log_page_step(info,page,"full-http-start",d); }
     int ok=http_get_to_memory(url,data,len,14*1024*1024,&status);
-    if(!ok) append_context("page",info->media_id,page+1,url);
+    if(ok){ char d[320]; snprintf(d,sizeof(d),"http=%ld bytes=%lu type=%s",status,(unsigned long)(len?*len:0),image_detect_type(data?*data:NULL,len?*len:0)); nh_log_page_step(info,page,"full-http-success",d); }
+    else { char d[320]; snprintf(d,sizeof(d),"http=%ld error=%s",status,nh_last_error()); nh_log_page_step(info,page,"full-http-failure",d); append_context("page",info->media_id,page+1,url); }
     return ok;
 }
 
 int nh_download_page_thumb_memory(const GalleryInfo *info,int page,unsigned char **data,size_t *len){
-    if(data)*data=NULL;if(len)*len=0;
-    if(!info||page<0||page>=info->num_pages)return 0;
+    if(data)*data=NULL;if(len)*len=0;if(!info||page<0||page>=info->num_pages)return 0;
     const char *ext=info->page_exts[page];
-    if(!ext[0]){
-        seterr("Gallery metadata has no image extension for this page.");
-        append_page_log(info,page,"metadata","pages[].path has no usable extension");
-        return 0;
-    }
-    char url[256];long status=0;
-    snprintf(url,sizeof(url),"https://t.nhentai.net/galleries/%d/%dt.%s",info->media_id,page+1,ext);
-    if(http_get_to_memory(url,data,len,1024*1024,&status))return 1;
-    append_context("page-thumb",info->media_id,page+1,url);
-    return 0;
+    if(!ext[0]){seterr("Gallery metadata has no image extension for this page.");nh_log_page_step(info,page,"thumbnail-metadata-failure","pages[].path has no usable extension");return 0;}
+    char url[256];long status=0;snprintf(url,sizeof(url),"https://t.nhentai.net/galleries/%d/%dt.%s",info->media_id,page+1,ext);
+    {char d[320];snprintf(d,sizeof(d),"url=%s",url);nh_log_page_step(info,page,"thumbnail-http-start",d);}
+    if(http_get_to_memory(url,data,len,1024*1024,&status)){char d[320];snprintf(d,sizeof(d),"http=%ld bytes=%lu type=%s",status,(unsigned long)(len?*len:0),image_detect_type(data?*data:NULL,len?*len:0));nh_log_page_step(info,page,"thumbnail-http-success",d);return 1;}
+    {char d[320];snprintf(d,sizeof(d),"http=%ld error=%s",status,nh_last_error());nh_log_page_step(info,page,"thumbnail-http-failure",d);}
+    append_context("page-thumb",info->media_id,page+1,url);return 0;
 }
 
 int nh_download_page_memory(const GalleryInfo*info,int page,unsigned char**data,size_t*len){

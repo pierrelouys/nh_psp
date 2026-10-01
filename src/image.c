@@ -1,4 +1,5 @@
 #include "app.h"
+#include <stdarg.h>
 #include <jpeglib.h>
 #include <png.h>
 #include <gif_lib.h>
@@ -6,18 +7,28 @@
 #include "../third_party/tiny_webp.h"
 
 typedef struct { const unsigned char *p; size_t len, pos; } PngMem;
+static char g_image_error[256];
+static void image_set_error(const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt); vsnprintf(g_image_error, sizeof(g_image_error), fmt, ap); va_end(ap);
+}
+const char *image_last_error(void) { return g_image_error[0] ? g_image_error : "none"; }
+const char *image_detect_type(const unsigned char *data, size_t len) {
+    if (!data || !len) return "empty";
+    if (len >= 2 && data[0] == 0xFF && data[1] == 0xD8) return "jpeg";
+    if (len >= 8 && !png_sig_cmp(data, 0, 8)) return "png";
+    if (len >= 12 && memcmp(data, "RIFF", 4) == 0 && memcmp(data + 8, "WEBP", 4) == 0) return "webp";
+    if (len >= 6 && (memcmp(data, "GIF87a", 6) == 0 || memcmp(data, "GIF89a", 6) == 0)) return "gif";
+    return "unknown";
+}
 static jmp_buf g_jpeg_jmp;
-static char g_image_error[192];
-static void image_err(const char *s){snprintf(g_image_error,sizeof(g_image_error),"%s",s?s:"unknown image error");}
-const char *image_last_error(void){return g_image_error[0]?g_image_error:"none";}
 static void jpeg_error_exit(j_common_ptr cinfo) { (void)cinfo; longjmp(g_jpeg_jmp, 1); }
 
 static uint32_t *load_jpeg_mem(const unsigned char *data, size_t len, int *outw, int *outh, int max_w, int max_h) {
     struct jpeg_decompress_struct c; struct jpeg_error_mgr base;
     c.err = jpeg_std_error(&base); base.error_exit = jpeg_error_exit;
-    if (setjmp(g_jpeg_jmp)) { jpeg_destroy_decompress(&c); return NULL; }
+    if (setjmp(g_jpeg_jmp)) { image_set_error("JPEG decoder signalled an error"); jpeg_destroy_decompress(&c); return NULL; }
     jpeg_create_decompress(&c); jpeg_mem_src(&c, data, len);
-    if (jpeg_read_header(&c, TRUE) != JPEG_HEADER_OK) { jpeg_destroy_decompress(&c); return NULL; }
+    if (jpeg_read_header(&c, TRUE) != JPEG_HEADER_OK) { image_set_error("JPEG header rejected"); jpeg_destroy_decompress(&c); return NULL; }
     c.out_color_space = JCS_RGB; c.scale_num = 1; c.scale_denom = 1;
     if (max_w > 0 && max_h > 0)
         while ((c.image_width / c.scale_denom > max_w || c.image_height / c.scale_denom > max_h) && c.scale_denom < 8) c.scale_denom *= 2;
@@ -25,7 +36,7 @@ static uint32_t *load_jpeg_mem(const unsigned char *data, size_t len, int *outw,
     jpeg_start_decompress(&c);
     int w=(int)c.output_width,h=(int)c.output_height;
     uint32_t *pix=(uint32_t*)malloc((size_t)w*h*4); unsigned char *row=(unsigned char*)malloc((size_t)w*3);
-    if(!pix||!row){free(pix);free(row);jpeg_destroy_decompress(&c);return NULL;}
+    if(!pix||!row){image_set_error("JPEG output allocation failed");free(pix);free(row);jpeg_destroy_decompress(&c);return NULL;}
     while(c.output_scanline<c.output_height){JSAMPROW r=row;jpeg_read_scanlines(&c,&r,1);int y=(int)c.output_scanline-1;for(int x=0;x<w;x++){unsigned char*q=row+x*3;pix[y*w+x]=0xFF000000u|((uint32_t)q[2]<<16)|((uint32_t)q[1]<<8)|q[0];}}
     free(row);jpeg_finish_decompress(&c);jpeg_destroy_decompress(&c);*outw=w;*outh=h;return pix;
 }
@@ -37,13 +48,13 @@ static void png_read_mem(png_structp png, png_bytep out, png_size_t n) {
 }
 
 static uint32_t *load_png_mem(const unsigned char *data,size_t len,int*outw,int*outh,int max_w,int max_h){
-    if(len<8||png_sig_cmp((png_const_bytep)data,0,8))return NULL;
-    png_structp png=png_create_read_struct(PNG_LIBPNG_VER_STRING,NULL,NULL,NULL);if(!png)return NULL;
-    png_infop info=png_create_info_struct(png);if(!info){png_destroy_read_struct(&png,NULL,NULL);return NULL;}
-    if(setjmp(png_jmpbuf(png))){png_destroy_read_struct(&png,&info,NULL);return NULL;}
+    if(len<8||png_sig_cmp((png_const_bytep)data,0,8)){image_set_error("PNG signature rejected");return NULL;}
+    png_structp png=png_create_read_struct(PNG_LIBPNG_VER_STRING,NULL,NULL,NULL);if(!png){image_set_error("PNG read struct allocation failed");return NULL;}
+    png_infop info=png_create_info_struct(png);if(!info){image_set_error("PNG info struct allocation failed");png_destroy_read_struct(&png,NULL,NULL);return NULL;}
+    if(setjmp(png_jmpbuf(png))){image_set_error("PNG decoder signalled an error");png_destroy_read_struct(&png,&info,NULL);return NULL;}
     PngMem mem={data,len,0};png_set_read_fn(png,&mem,png_read_mem);png_read_info(png,info);
     png_uint_32 w,h;int depth,type,interlace;png_get_IHDR(png,info,&w,&h,&depth,&type,&interlace,NULL,NULL);
-    if(interlace!=PNG_INTERLACE_NONE){png_destroy_read_struct(&png,&info,NULL);return NULL;}
+    if(interlace!=PNG_INTERLACE_NONE){image_set_error("PNG interlaced image is unsupported");png_destroy_read_struct(&png,&info,NULL);return NULL;}
     png_set_strip_16(png);if(type==PNG_COLOR_TYPE_PALETTE)png_set_palette_to_rgb(png);if(type==PNG_COLOR_TYPE_GRAY&&depth<8)png_set_expand_gray_1_2_4_to_8(png);if(png_get_valid(png,info,PNG_INFO_tRNS))png_set_tRNS_to_alpha(png);if(type==PNG_COLOR_TYPE_GRAY||type==PNG_COLOR_TYPE_GRAY_ALPHA)png_set_gray_to_rgb(png);if(type==PNG_COLOR_TYPE_RGB||type==PNG_COLOR_TYPE_GRAY)png_set_add_alpha(png,0xFF,PNG_FILLER_AFTER);png_read_update_info(png,info);
     int step=1;if(max_w>0&&max_h>0)while(((int)w/step>max_w||(int)h/step>max_h)&&step<16)step*=2;while(((unsigned long)w*h)/((unsigned long)step*step)>2400000UL&&step<16)step*=2;
     int rw=(int)w/step;if(rw<1)rw=1;int rh=(int)h/step;if(rh<1)rh=1;png_size_t rb=png_get_rowbytes(png,info);png_bytep row=(png_bytep)malloc(rb);uint32_t*pix=(uint32_t*)malloc((size_t)rw*rh*4);if(!row||!pix){free(row);free(pix);png_destroy_read_struct(&png,&info,NULL);return NULL;}
@@ -66,7 +77,7 @@ static uint32_t *load_webp_mem(const unsigned char *data,size_t len,int*outw,int
     unsigned char *rgba=twp_read_from_memory((void*)data,(int)len,&dw,&dh,twp_FORMAT_RGBA,twp_FLAG_SKIP_LOOP_FILTER);
     if(!rgba) return NULL;
     uint32_t *pix=(uint32_t*)malloc((size_t)dw*(size_t)dh*4);
-    if(!pix){free(rgba);return NULL;}
+    if(!pix){image_set_error("WebP output allocation failed");free(rgba);return NULL;}
     for(int y=0;y<dh;y++){
         for(int x=0;x<dw;x++){
             const unsigned char *q=rgba+((size_t)y*(size_t)dw+(size_t)x)*4;
@@ -79,48 +90,38 @@ static uint32_t *load_webp_mem(const unsigned char *data,size_t len,int*outw,int
 static int read_file(const char *path,unsigned char**data,size_t*len){FILE*fp=fopen(path,"rb");if(!fp)return 0;fseek(fp,0,SEEK_END);long n=ftell(fp);fseek(fp,0,SEEK_SET);if(n<=0||n>14*1024*1024){fclose(fp);return 0;}unsigned char*p=(unsigned char*)malloc((size_t)n);if(!p){fclose(fp);return 0;}if(fread(p,1,(size_t)n,fp)!=(size_t)n){free(p);fclose(fp);return 0;}fclose(fp);*data=p;*len=(size_t)n;return 1;}
 
 int image_load_memory(const unsigned char *data,size_t len,uint32_t**pixels,int*w,int*h,int max_w,int max_h){
-    *pixels=NULL;*w=*h=0;g_image_error[0]=0;if(!data||!len){image_err("no image data");return 0;}
+    if(pixels)*pixels=NULL; if(w)*w=0; if(h)*h=0; g_image_error[0]=0;
+    if(!data||!len){image_set_error("no input bytes");return 0;}
+    image_set_error("unknown image format");
     if(len>=2&&data[0]==0xFF&&data[1]==0xD8){
-        *pixels=load_jpeg_mem(data,len,w,h,max_w,max_h);
-        if(!*pixels) image_err("JPEG decoder failed");
-        return *pixels!=NULL;
+        image_set_error("JPEG decoder failed");
+        if(pixels)*pixels=load_jpeg_mem(data,len,w,h,max_w,max_h);
+        if(pixels && *pixels) { g_image_error[0]=0; return 1; }
+        return 0;
     }
     if(len>=8&&!png_sig_cmp(data,0,8)){
-        *pixels=load_png_mem(data,len,w,h,max_w,max_h);
-        if(!*pixels) image_err("PNG decoder failed");
-        return *pixels!=NULL;
+        image_set_error("PNG decoder failed");
+        if(pixels)*pixels=load_png_mem(data,len,w,h,max_w,max_h);
+        if(pixels && *pixels) { g_image_error[0]=0; return 1; }
+        return 0;
     }
     if(len>=16 && memcmp(data,"RIFF",4)==0 && memcmp(data+8,"WEBP",4)==0){
         int ww=0,hh=0,lossless=0,alpha=0;
-        if(len<12){image_err("WebP header shorter than RIFF/WEBP signature");return 0;}
-        if(!twp_get_info_from_memory((void*)data,(int)len,&ww,&hh,&lossless,&alpha)){
-            image_err("tiny-webp: twp_get_info_from_memory failed");return 0;
-        }
-        if(lossless){image_err("WebP decoder reports lossless WebP");return 0;}
-        if(ww<=0||hh<=0){image_err("WebP decoder returned invalid dimensions");return 0;}
+        if(!twp_get_info_from_memory((void*)data,(int)len,&ww,&hh,&lossless,&alpha)){image_set_error("WebP header/info parse failed");return 0;}
+        if(lossless){image_set_error("WebP is lossless and this decoder path rejects lossless input");return 0;}
+        unsigned char *rgba=twp_read_from_memory((void*)data,(int)len,&ww,&hh,twp_FORMAT_RGBA,0);
+        if(!rgba){image_set_error("WebP pixel decode failed");return 0;}
         int step=1;
         if(max_w>0&&max_h>0)while((ww/step>max_w||hh/step>max_h)&&step<8)step*=2;
         while(((unsigned long long)ww*hh)/((unsigned long long)step*step)>2400000ULL&&step<8)step*=2;
         int rw=ww/step;if(rw<1)rw=1;int rh=hh/step;if(rh<1)rh=1;
-        {
-            unsigned char *rgba=twp_read_from_memory((void*)data,(int)len,&ww,&hh,twp_FORMAT_RGBA,0);
-            if(!rgba){image_err("tiny-webp: twp_read_from_memory failed");return 0;}
-            uint32_t *out=(uint32_t*)malloc((size_t)rw*rh*4);
-            if(!out){free(rgba);image_err("WebP RGBA decode succeeded but pixel buffer allocation failed");return 0;}
-            for(int y=0;y<rh;y++){
-                int sy=y*step;if(sy>=hh)sy=hh-1;
-                for(int x=0;x<rw;x++){
-                    int sx=x*step;if(sx>=ww)sx=ww-1;
-                    const unsigned char*q=rgba+((size_t)sy*(size_t)ww+(size_t)sx)*4;
-                    out[(size_t)y*(size_t)rw+x]=((uint32_t)q[3]<<24)|((uint32_t)q[2]<<16)|((uint32_t)q[1]<<8)|q[0];
-                }
-            }
-            free(rgba);*pixels=out;*w=rw;*h=rh;
-            return 1;
-        }
+        uint32_t *out=(uint32_t*)malloc((size_t)rw*rh*4);
+        if(!out){image_set_error("WebP output allocation failed");free(rgba);return 0;}
+        for(int y=0;y<rh;y++){int sy=y*step;if(sy>=hh)sy=hh-1;for(int x=0;x<rw;x++){int sx=x*step;if(sx>=ww)sx=ww-1;const unsigned char*q=rgba+((size_t)sy*ww+sx)*4;out[(size_t)y*rw+x]=((uint32_t)q[3]<<24)|((uint32_t)q[2]<<16)|((uint32_t)q[1]<<8)|q[0];}}
+        free(rgba);*pixels=out;*w=rw;*h=rh;g_image_error[0]=0;return 1;
     }
-    image_err("unrecognized image format");
-    return 0;
+    if(len>=6 && (memcmp(data,"GIF87a",6)==0 || memcmp(data,"GIF89a",6)==0)){image_set_error("GIF format detected but GIF decoding is not implemented");return 0;}
+    image_set_error("unknown image signature"); return 0;
 }
 
 int image_load_fit(const char*path,uint32_t**pixels,int*w,int*h){unsigned char*d=NULL;size_t n=0;if(!read_file(path,&d,&n))return 0;int ok=image_load_memory(d,n,pixels,w,h,480,272);free(d);return ok;}
