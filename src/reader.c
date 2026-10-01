@@ -46,14 +46,14 @@ static int load_decoded_page_thumb(const GalleryInfo *info,int page,uint32_t **p
     unsigned char *data=NULL;size_t len=0;
     if(!nh_download_page_thumb_memory(info,page,&data,&len))return 0;
     int ok=image_load_memory(data,len,pix,w,h,0,0);
-    if(!ok) nh_log_page_error(info,page,"thumbnail-decode","HTTP succeeded but image decoder rejected the downloaded bytes");
+    if(!ok){char d[220];snprintf(d,sizeof(d),"HTTP succeeded; %s",image_last_error());nh_log_page_error(info,page,"thumbnail-decode",d);}
     free(data);return ok;
 }
 static int load_decoded_page_full(const GalleryInfo *info,int page,uint32_t **pix,int *w,int *h){
     unsigned char *data=NULL;size_t len=0;
     if(!nh_download_page_memory(info,page,&data,&len))return 0;
     int ok=image_load_memory(data,len,pix,w,h,0,0);
-    if(!ok) nh_log_page_error(info,page,"full-decode","HTTP succeeded but image decoder rejected the downloaded bytes");
+    if(!ok){char d[220];snprintf(d,sizeof(d),"HTTP succeeded; %s",image_last_error());nh_log_page_error(info,page,"full-decode",d);}
     free(data);return ok;
 }
 
@@ -105,12 +105,12 @@ int reader_run(const Gallery *g){
                             /* A successful full endpoint must still be larger than the thumbnail.
                                Do not silently replace the viewer with the same thumbnail. */
                             image_free(fullpix);
-                            ui_message("Full image", "Full-size image was not larger than the thumbnail.\n\nCheck errors.log for the attempted formats.");
-                        ui_wait_buttons_released();
+                            ui_message("Full image", "Full-size image was not larger than the thumbnail.\n\nPress X to continue.");
+                        ui_wait_cross();
                         }
                     } else {
-                        ui_message("Full image", "Full-size image could not be displayed.\n\nThe API-specified format was requested.\nIf HTTP succeeded, the decoder failure is recorded in errors.log.");
-                        ui_wait_buttons_released();
+                        char msg[360];snprintf(msg,sizeof(msg),"Full-size image could not be displayed.\n\n%s\n\nPress X to continue.",image_last_error());ui_message("Full image",msg);
+                        ui_wait_cross();
                     }
                 }
             }
