@@ -5,6 +5,10 @@
 #include <setjmp.h>
 #include "../third_party/tiny_webp.h"
 
+static char g_image_error[160];
+static void image_err(const char *s){snprintf(g_image_error,sizeof(g_image_error),"%s",s?s:"unknown image error");}
+const char *image_last_error(void){return g_image_error[0]?g_image_error:"unknown image error";}
+
 typedef struct { const unsigned char *p; size_t len, pos; } PngMem;
 static jmp_buf g_jpeg_jmp;
 static void jpeg_error_exit(j_common_ptr cinfo) { (void)cinfo; longjmp(g_jpeg_jmp, 1); }
@@ -49,111 +53,63 @@ static uint32_t *load_png_mem(const unsigned char *data,size_t len,int*outw,int*
 }
 
 
-typedef enum {
-    IMAGE_FMT_UNKNOWN = 0,
-    IMAGE_FMT_JPEG,
-    IMAGE_FMT_PNG,
-    IMAGE_FMT_GIF,
-    IMAGE_FMT_WEBP,
-    IMAGE_FMT_BMP
-} ImageFormat;
-
-static char g_image_error[192];
-
-static const char *image_format_name(ImageFormat f){
-    switch(f){
-        case IMAGE_FMT_JPEG: return "JPEG";
-        case IMAGE_FMT_PNG: return "PNG";
-        case IMAGE_FMT_GIF: return "GIF";
-        case IMAGE_FMT_WEBP: return "WEBP";
-        case IMAGE_FMT_BMP: return "BMP";
-        default: return "UNKNOWN";
-    }
-}
-
-static ImageFormat image_detect_format(const unsigned char *data,size_t len){
-    if(len>=2 && data[0]==0xFF && data[1]==0xD8) return IMAGE_FMT_JPEG;
-    if(len>=8 && !png_sig_cmp(data,0,8)) return IMAGE_FMT_PNG;
-    if(len>=6 && memcmp(data,"GIF87a",6)==0) return IMAGE_FMT_GIF;
-    if(len>=6 && memcmp(data,"GIF89a",6)==0) return IMAGE_FMT_GIF;
-    if(len>=12 && memcmp(data,"RIFF",4)==0 && memcmp(data+8,"WEBP",4)==0) return IMAGE_FMT_WEBP;
-    if(len>=2 && data[0]=='B' && data[1]=='M') return IMAGE_FMT_BMP;
-    return IMAGE_FMT_UNKNOWN;
-}
-
-static void image_set_error(const char *fmt,...){
-    va_list ap; va_start(ap,fmt); vsnprintf(g_image_error,sizeof(g_image_error),fmt,ap); va_end(ap);
-}
-
-const char *image_last_error(void){ return g_image_error[0] ? g_image_error : "unknown image decoder error"; }
-
 static uint32_t *load_webp_mem(const unsigned char *data,size_t len,int*outw,int*outh,int max_w,int max_h){
-    if(len<12 || memcmp(data,"RIFF",4)!=0 || memcmp(data+8,"WEBP",4)!=0){
-        image_set_error("WebP signature check failed");
-        return NULL;
-    }
     int w=0,h=0,lossless=0,alpha=0;
-    if(!twp_get_info_from_memory((void*)data,(int)len,&w,&h,&lossless,&alpha)){
-        image_set_error("WebP header detection failed (RIFF/WEBP present)");
-        return NULL;
-    }
-    /* RGBA decoding supports normal VP8 lossy WebP. Do not reject images merely
-       because of lossless/alpha metadata, and do not impose an arbitrary pixel
-       limit before decoding. The caller decides whether to scale the result. */
+    if(len<16 || memcmp(data,"RIFF",4)!=0 || memcmp(data+8,"WEBP",4)!=0){image_err("webp header not recognized");return NULL;}
+    if(!twp_get_info_from_memory((void*)data,(int)len,&w,&h,&lossless,&alpha)){image_err("webp info parser rejected the file");return NULL;}
+    if(lossless){image_err("webp is lossless; decoder path only supports lossy VP8");return NULL;}
+    if(w<=0||h<=0){image_err("webp reported invalid dimensions");return NULL;}
+    if((unsigned long long)w*(unsigned long long)h>2400000ULL){image_err("webp exceeds 2.4 megapixel decode budget");return NULL;}
+
     int dw=w,dh=h;
-    unsigned char *rgba=twp_read_from_memory((void*)data,(int)len,&dw,&dh,twp_FORMAT_RGBA,0);
+    /* tiny-webp allocates the decoded RGBA buffer. Reuse that buffer as the
+       final PSP pixel buffer instead of allocating another full-size image. */
+    unsigned char *rgba=twp_read_from_memory((void*)data,(int)len,&dw,&dh,twp_FORMAT_RGBA,twp_FLAG_SKIP_LOOP_FILTER);
     if(!rgba){
-        image_set_error("WebP decoder rejected detected %dx%d %s image",w,h,lossless?"lossless":"lossy");
-        return NULL;
+        unsigned long free_ram=(unsigned long)sceKernelTotalFreeMemSize();
+        char e[160];snprintf(e,sizeof(e),"webp VP8 decode failed (%dx%d, %lu KB free)",w,h,free_ram/1024UL);
+        image_err(e);return NULL;
     }
+
     int step=1;
-    if(max_w>0&&max_h>0) while((dw/step>max_w||dh/step>max_h)&&step<16) step*=2;
-    int rw=dw/step;if(rw<1)rw=1;
-    int rh=dh/step;if(rh<1)rh=1;
-    uint32_t *pix=(uint32_t*)malloc((size_t)rw*(size_t)rh*4);
-    if(!pix){free(rgba);image_set_error("WebP decoded but output pixel allocation failed (%dx%d)",rw,rh);return NULL;}
+    if(max_w>0&&max_h>0)while((dw/step>max_w||dh/step>max_h)&&step<8)step*=2;
+    while(((unsigned long long)dw*dh)/((unsigned long long)step*step)>2400000ULL&&step<8)step*=2;
+    int rw=dw/step;if(rw<1)rw=1;int rh=dh/step;if(rh<1)rh=1;
+
+    uint32_t *out=(uint32_t*)rgba;
     for(int y=0;y<rh;y++){
         int sy=y*step;if(sy>=dh)sy=dh-1;
         for(int x=0;x<rw;x++){
             int sx=x*step;if(sx>=dw)sx=dw-1;
-            const unsigned char*q=rgba+((size_t)sy*(size_t)dw+(size_t)sx)*4;
-            pix[(size_t)y*(size_t)rw+x]=((uint32_t)q[3]<<24)|((uint32_t)q[2]<<16)|((uint32_t)q[1]<<8)|q[0];
+            const unsigned char *q=rgba+((size_t)sy*(size_t)dw+(size_t)sx)*4;
+            out[(size_t)y*(size_t)rw+x]=((uint32_t)q[3]<<24)|((uint32_t)q[2]<<16)|((uint32_t)q[1]<<8)|q[0];
         }
     }
-    free(rgba);*outw=rw;*outh=rh;return pix;
+    *outw=rw;*outh=rh;image_err("ok");return out;
 }
 
 static int read_file(const char *path,unsigned char**data,size_t*len){FILE*fp=fopen(path,"rb");if(!fp)return 0;fseek(fp,0,SEEK_END);long n=ftell(fp);fseek(fp,0,SEEK_SET);if(n<=0||n>14*1024*1024){fclose(fp);return 0;}unsigned char*p=(unsigned char*)malloc((size_t)n);if(!p){fclose(fp);return 0;}if(fread(p,1,(size_t)n,fp)!=(size_t)n){free(p);fclose(fp);return 0;}fclose(fp);*data=p;*len=(size_t)n;return 1;}
 
 int image_load_memory(const unsigned char *data,size_t len,uint32_t**pixels,int*w,int*h,int max_w,int max_h){
-    *pixels=NULL;*w=*h=0;g_image_error[0]=0;
-    if(!data||!len){image_set_error("empty image buffer");return 0;}
-
-    /* Detect the actual bytes before handing the buffer to a decoder. The file
-       extension is never used to select a decoder. */
-    ImageFormat fmt=image_detect_format(data,len);
-    if(fmt==IMAGE_FMT_UNKNOWN){
-        char magic[32];int n=(int)(len<12?len:12),off=0;
-        for(int i=0;i<n&&off<(int)sizeof(magic)-4;i++) off+=snprintf(magic+off,sizeof(magic)-off,i?" %02X":"%02X",data[i]);
-        image_set_error("unknown image format (first bytes: %s)",magic);
-        return 0;
+    *pixels=NULL;*w=*h=0;image_err("no image data");
+    if(!data||!len)return 0;
+    if(len>=2&&data[0]==0xFF&&data[1]==0xD8){
+        *pixels=load_jpeg_mem(data,len,w,h,max_w,max_h);
+        if(!*pixels)image_err("JPEG decoder rejected the bytes");
+        return *pixels!=NULL;
     }
-
-    switch(fmt){
-        case IMAGE_FMT_JPEG:
-            *pixels=load_jpeg_mem(data,len,w,h,max_w,max_h);break;
-        case IMAGE_FMT_PNG:
-            *pixels=load_png_mem(data,len,w,h,max_w,max_h);break;
-        case IMAGE_FMT_WEBP:
-            *pixels=load_webp_mem(data,len,w,h,max_w,max_h);break;
-        case IMAGE_FMT_GIF:
-        case IMAGE_FMT_BMP:
-            image_set_error("detected %s but no decoder is enabled",image_format_name(fmt));
-            return 0;
-        default: break;
+    if(len>=8&&!png_sig_cmp(data,0,8)){
+        *pixels=load_png_mem(data,len,w,h,max_w,max_h);
+        if(!*pixels)image_err("PNG decoder rejected the bytes");
+        return *pixels!=NULL;
     }
-    if(!*pixels && !g_image_error[0]) image_set_error("%s decoder rejected the image",image_format_name(fmt));
-    return *pixels!=NULL;
+    if(len>=16 && memcmp(data,"RIFF",4)==0 && memcmp(data+8,"WEBP",4)==0){
+        *pixels=load_webp_mem(data,len,w,h,max_w,max_h);
+        return *pixels!=NULL;
+    }
+    image_err("unknown image signature");
+    image_err("unknown/unsupported image format");
+    return 0;
 }
 
 int image_load_fit(const char*path,uint32_t**pixels,int*w,int*h){unsigned char*d=NULL;size_t n=0;if(!read_file(path,&d,&n))return 0;int ok=image_load_memory(d,n,pixels,w,h,480,272);free(d);return ok;}

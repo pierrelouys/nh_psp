@@ -36,9 +36,15 @@ jobs:
       - name: Build
         run: make clean && make -j2
 
+      - name: Package Memory Stick layout
+        run: |
+          rm -rf artifact
+          mkdir -p artifact/PSP/GAME/NHPSP
+          cp EBOOT.PBP artifact/PSP/GAME/NHPSP/EBOOT.PBP
+          cp README.md TEST_PLAN.md artifact/
+
       - name: Upload EBOOT
         uses: actions/upload-artifact@v4
         with:
           name: NHPSP-EBOOT
-          path: EBOOT.PBP
-          if-no-files-found: error
+          path: artifact
