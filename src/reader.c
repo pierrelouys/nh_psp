@@ -1,5 +1,6 @@
 #include "app.h"
 #include "font.h"
+#include <malloc.h>
 
 static unsigned int reader_now_ms(void){return (unsigned int)(sceKernelGetSystemTimeLow()/1000u);}
 static int scroll_offset(const char *s,int w,int scale){
@@ -9,7 +10,7 @@ static int scroll_offset(const char *s,int w,int scale){
     return (int)(((t-700u)/90u)%cycle);
 }
 
-static void draw_reader(const uint32_t *pix,int iw,int ih,int page,int total,int zoom,int panx,int pany,int full){
+static void draw_reader(const uint32_t *pix,int iw,int ih,int page,int total,int zoom,int panx,int pany,int full,int diagnostics){
     ui_clear(0xFF000000);
     int dw=iw,dh=ih;
     if(zoom==0){
@@ -27,6 +28,20 @@ static void draw_reader(const uint32_t *pix,int iw,int ih,int page,int total,int
 
     ui_fill_rect(0,0,210,20,0xCC000000);char b[96];snprintf(b,sizeof(b),"%d/%d %s",page+1,total,full?"FULL":"THUMB");font_draw(6,3,1,b,0xFFFFFFFF);
     if(zoom>0){snprintf(b,sizeof(b),"%d%%",(int[]){50,65,80,100}[zoom-1]);ui_fill_rect(150,0,55,20,0xCC000000);font_draw(156,3,1,b,0xFFFFFFFF);}
+    if(diagnostics){
+        ui_fill_rect(0,250,480,22,0xE0000000);
+        char d[112];
+        struct mallinfo mi=mallinfo();
+        size_t heap_total=(mi.arena>0)?(size_t)mi.arena:0;
+        size_t heap_used=(mi.uordblks>0)?(size_t)mi.uordblks:0;
+        size_t heap_free=(mi.fordblks>0)?(size_t)mi.fordblks:0;
+        snprintf(d,sizeof(d),"HEAP %.1f/%.1f MB F %.1f   DL %.1f KB/s",
+                 (double)heap_used/(1024.0*1024.0),
+                 (double)heap_total/(1024.0*1024.0),
+                 (double)heap_free/(1024.0*1024.0),
+                 http_current_download_kbps());
+        font_draw(5,253,1,d,0xFFFFFFFF);
+    }
     ui_present();
 }
 
@@ -87,7 +102,7 @@ static int gallery_detail_run(int id,GalleryInfo *out_info){
 
 int reader_run(const Gallery *g){
     if(!g)return 0;GalleryInfo info;if(!gallery_detail_run(g->id,&info))return 0;
-    int page=0,zoom=0,panx=0,pany=0,full=0;ui_wait_buttons_released();
+    int page=0,zoom=0,panx=0,pany=0,full=0,diagnostics=0;ui_wait_buttons_released();
     for(;;){
         uint32_t *pix=NULL;int iw=0,ih=0;
         ui_message(info.title[0]?info.title:"Gallery","Loading thumbnail...");
@@ -95,9 +110,10 @@ int reader_run(const Gallery *g){
             char msg[300];snprintf(msg,sizeof(msg),"Page %d/%d thumbnail failed.\n%s\n\nDetails: errors.log",page+1,info.num_pages,nh_last_error());ui_message("Image error",msg);ui_wait_exit();return 0;
         }
         for(;;){
-            draw_reader(pix,iw,ih,page,info.num_pages,zoom,panx,pany,full);
+            draw_reader(pix,iw,ih,page,info.num_pages,zoom,panx,pany,full,diagnostics);
             uint32_t pressed=0,held=0;int ax=0,ay=0;ui_read_input(&pressed,&held,&ax,&ay);
             if(pressed&PSP_CTRL_TRIANGLE){image_free(pix);return 0;}
+            if(pressed&PSP_CTRL_SELECT){diagnostics=!diagnostics;continue;}
             if(pressed&PSP_CTRL_LTRIGGER){if(page>0){image_free(pix);page--;zoom=0;panx=pany=0;full=0;break;}}
             if(pressed&PSP_CTRL_RTRIGGER){if(page+1<info.num_pages){image_free(pix);page++;zoom=0;panx=pany=0;full=0;break;}}
             if(pressed&PSP_CTRL_SQUARE){

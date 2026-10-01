@@ -9,8 +9,6 @@ static double g_current_download_kbps;
 static size_t g_current_bytes;
 static unsigned int g_speed_last_ms;
 static size_t g_speed_last_bytes;
-static int g_download_active;
-static unsigned int g_last_status_present_ms;
 
 typedef struct {
     FILE *fp;
@@ -18,54 +16,12 @@ typedef struct {
     size_t max_bytes;
 } FileSink;
 
-static unsigned int http_now_ms(void) {
-    return (unsigned int)(sceKernelGetSystemTimeLow() / 1000u);
-}
-
-static void http_speed_begin(void) {
-    g_download_active = 1;
-    g_current_download_kbps = 0.0;
-    g_current_bytes = 0;
-    g_speed_last_ms = 0;
-    g_speed_last_bytes = 0;
-    g_last_status_present_ms = 0;
-}
-
-static void http_speed_update(size_t total_bytes) {
-    unsigned int now = http_now_ms();
-    if (!g_speed_last_ms) {
-        g_speed_last_ms = now;
-        g_speed_last_bytes = total_bytes;
-    } else {
-        unsigned int dt = now - g_speed_last_ms;
-        if (dt >= 100) {
-            g_current_download_kbps = ((double)(total_bytes - g_speed_last_bytes) / 1024.0) / ((double)dt / 1000.0);
-            g_speed_last_ms = now;
-            g_speed_last_bytes = total_bytes;
-        }
-    }
-    g_current_bytes = total_bytes;
-    if (now - g_last_status_present_ms >= 200) {
-        g_last_status_present_ms = now;
-        ui_status_tick();
-    }
-}
-
-static void http_speed_end(void) {
-    g_download_active = 0;
-    g_current_download_kbps = 0.0;
-    g_current_bytes = 0;
-    g_speed_last_ms = 0;
-    g_speed_last_bytes = 0;
-}
-
 static size_t write_file(void *ptr, size_t size, size_t nmemb, void *userdata) {
     FileSink *sink = (FileSink *)userdata;
     size_t n = size * nmemb;
     if (n > sink->max_bytes || sink->bytes > sink->max_bytes - n) return 0;
     if (fwrite(ptr, 1, n, sink->fp) != n) return 0;
     sink->bytes += n;
-    http_speed_update(sink->bytes);
     return n;
 }
 
@@ -93,7 +49,19 @@ static size_t write_mem(void *ptr, size_t size, size_t nmemb, void *userdata) {
     }
     memcpy(sink->data + sink->bytes, ptr, n);
     sink->bytes += n;
-    http_speed_update(sink->bytes);
+    {
+        unsigned int now = (unsigned int)(sceKernelGetSystemTimeLow() / 1000u);
+        if (!g_speed_last_ms) { g_speed_last_ms = now; g_speed_last_bytes = sink->bytes; }
+        else {
+            unsigned int dt = now - g_speed_last_ms;
+            if (dt >= 100) {
+                g_current_download_kbps = ((double)(sink->bytes - g_speed_last_bytes) / 1024.0) / ((double)dt / 1000.0);
+                g_speed_last_ms = now;
+                g_speed_last_bytes = sink->bytes;
+            }
+        }
+        g_current_bytes = sink->bytes;
+    }
     return n;
 }
 
@@ -129,11 +97,15 @@ const char *http_last_error(void) {
 
 const char *nh_last_error(void) { return http_last_error(); }
 double http_last_download_kbps(void) {
+    if (g_speed_last_ms) {
+        unsigned int now=(unsigned int)(sceKernelGetSystemTimeLow()/1000u);
+        unsigned int dt=now-g_speed_last_ms;
+        if (dt>0 && dt<1000) return g_current_download_kbps;
+    }
     if(g_last_download_seconds<=0.0) return 0.0;
     return ((double)g_last_download_bytes/1024.0)/g_last_download_seconds;
 }
-double http_current_download_kbps(void) { return g_download_active ? g_current_download_kbps : 0.0; }
-int http_download_active(void) { return g_download_active; }
+double http_current_download_kbps(void) { return g_current_download_kbps; }
 
 static void clear_info(HttpInfo *i) {
     if (i) memset(i, 0, sizeof(*i));
@@ -177,11 +149,10 @@ static void log_http_error(const char *url, CURLcode rc, long code, long os_errn
 int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes,
                         long timeout_sec, HttpInfo *info) {
     clear_info(info);
-    http_speed_begin();
-    if (!g_curl) { set_error("HTTP is not initialized"); http_speed_end(); return 0; }
+    if (!g_curl) { set_error("HTTP is not initialized"); return 0; }
 
     FILE *fp = fopen(path, "wb");
-    if (!fp) { set_error("Cannot create output file"); http_speed_end(); return 0; }
+    if (!fp) { set_error("Cannot create output file"); return 0; }
 
     FileSink sink = { fp, 0, max_bytes };
     char errbuf[CURL_ERROR_SIZE];
@@ -254,7 +225,6 @@ int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes,
         set_error(e);
         log_http_error(url, rc, code, os_errno, e, primary);
         remove(path);
-        http_speed_end();
         return 0;
     }
     if (code < 200 || code >= 300) {
@@ -263,11 +233,9 @@ int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes,
         set_error(tmp);
         log_http_error(url, rc, code, os_errno, tmp, primary);
         remove(path);
-        http_speed_end();
         return 0;
     }
     g_error[0] = 0;
-    http_speed_end();
     return 1;
 }
 
@@ -356,20 +324,18 @@ int http_tls_probe(const char *url, int verify, HttpInfo *info) {
     if (trace) fclose(trace);
     if (rc != CURLE_OK) {
         if (errbuf[0]) set_error(errbuf); else set_error(curl_easy_strerror(rc));
-        http_speed_end();
         return 0;
     }
     g_error[0] = 0;
-    http_speed_end();
     return 1;
 }
 
 int http_get_to_memory(const char *url, unsigned char **data, size_t *len, size_t max_bytes, long *status) {
-    http_speed_begin();
+    g_current_download_kbps = 0.0; g_current_bytes = 0; g_speed_last_ms = 0; g_speed_last_bytes = 0;
     if (data) *data = NULL;
     if (len) *len = 0;
     if (status) *status = 0;
-    if (!g_curl || !data || !len) { set_error("HTTP is not initialized"); http_speed_end(); return 0; }
+    if (!g_curl || !data || !len) { set_error("HTTP is not initialized"); return 0; }
 
     MemSink sink; memset(&sink, 0, sizeof(sink)); sink.max_bytes = max_bytes;
     char errbuf[CURL_ERROR_SIZE]; memset(errbuf, 0, sizeof(errbuf));
@@ -420,15 +386,14 @@ int http_get_to_memory(const char *url, unsigned char **data, size_t *len, size_
     if (rc != CURLE_OK) {
         const char *e = errbuf[0] ? errbuf : curl_easy_strerror(rc);
         set_error(e); log_http_error(url, rc, code, os_errno, e, primary);
-        free(sink.data); http_speed_end(); return 0;
+        free(sink.data); return 0;
     }
     if (code < 200 || code >= 300) {
         char tmp[96]; snprintf(tmp, sizeof(tmp), "HTTP status %ld", code); set_error(tmp);
         log_http_error(url, rc, code, os_errno, tmp, primary);
-        free(sink.data); http_speed_end(); return 0;
+        free(sink.data); return 0;
     }
     *data = sink.data; *len = sink.bytes; g_error[0] = 0;
-    http_speed_end();
     return 1;
 }
 
