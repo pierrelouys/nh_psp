@@ -67,24 +67,34 @@ static uint32_t *load_webp_mem(const unsigned char *data,size_t len,int*outw,int
     if(len<16 || memcmp(data,"RIFF",4)!=0 || memcmp(data+8,"WEBP",4)!=0) return NULL;
     if(len<21 || memcmp(data+12,"VP8 ",4)!=0) return NULL; /* lossy VP8 only */
     int w=0,h=0,lossless=0,alpha=0;
-    if(!twp_get_info_from_memory((void*)data,(int)len,&w,&h,&lossless,&alpha)) return NULL;
-    if(lossless) return NULL;
-    if(w<=0||h<=0 || (unsigned long)w*(unsigned long)h>2400000UL) return NULL;
+    if(!twp_get_info_from_memory((void*)data,(int)len,&w,&h,&lossless,&alpha)){
+        image_set_error("WebP header/info parse failed");
+        return NULL;
+    }
+    if(lossless){
+        image_set_error("WebP is lossless and this decoder path rejects lossless input");
+        return NULL;
+    }
+    if(w<=0||h<=0 || (unsigned long)w*(unsigned long)h>2400000UL){
+        image_set_error("WebP dimensions rejected: %dx%d",w,h);
+        return NULL;
+    }
     int dw=w,dh=h;
-    /* WebP pages are normally ~1280x1800 and fit this budget.  For a larger
-       source, decode is refused rather than allocating an unsafe full-size buffer. */
     (void)max_w; (void)max_h;
     unsigned char *rgba=twp_read_from_memory((void*)data,(int)len,&dw,&dh,twp_FORMAT_RGBA,twp_FLAG_SKIP_LOOP_FILTER);
-    if(!rgba) return NULL;
-    uint32_t *pix=(uint32_t*)malloc((size_t)dw*(size_t)dh*4);
-    if(!pix){image_set_error("WebP output allocation failed");free(rgba);return NULL;}
-    for(int y=0;y<dh;y++){
-        for(int x=0;x<dw;x++){
+    if(!rgba){
+        image_set_error("WebP pixel decode failed: decoded dimensions %dx%d",w,h);
+        return NULL;
+    }
+    uint32_t *pix=(uint32_t*)rgba;
+    for(int y=dh-1;y>=0;y--){
+        for(int x=dw-1;x>=0;x--){
             const unsigned char *q=rgba+((size_t)y*(size_t)dw+(size_t)x)*4;
             pix[(size_t)y*(size_t)dw+x]=0xFF000000u|((uint32_t)q[2]<<16)|((uint32_t)q[1]<<8)|q[0];
         }
     }
-    free(rgba); *outw=dw; *outh=dh; return pix;
+    *outw=dw; *outh=dh;
+    return pix;
 }
 
 static int read_file(const char *path,unsigned char**data,size_t*len){FILE*fp=fopen(path,"rb");if(!fp)return 0;fseek(fp,0,SEEK_END);long n=ftell(fp);fseek(fp,0,SEEK_SET);if(n<=0||n>14*1024*1024){fclose(fp);return 0;}unsigned char*p=(unsigned char*)malloc((size_t)n);if(!p){fclose(fp);return 0;}if(fread(p,1,(size_t)n,fp)!=(size_t)n){free(p);fclose(fp);return 0;}fclose(fp);*data=p;*len=(size_t)n;return 1;}
@@ -107,17 +117,52 @@ int image_load_memory(const unsigned char *data,size_t len,uint32_t**pixels,int*
     }
     if(len>=16 && memcmp(data,"RIFF",4)==0 && memcmp(data+8,"WEBP",4)==0){
         int ww=0,hh=0,lossless=0,alpha=0;
-        if(!twp_get_info_from_memory((void*)data,(int)len,&ww,&hh,&lossless,&alpha)){image_set_error("WebP header/info parse failed");return 0;}
-        if(lossless){image_set_error("WebP is lossless and this decoder path rejects lossless input");return 0;}
+        if(!twp_get_info_from_memory((void*)data,(int)len,&ww,&hh,&lossless,&alpha)){
+            image_set_error("WebP header/info parse failed");
+            return 0;
+        }
+        image_set_error("WebP info: %dx%d lossless=%d alpha=%d",ww,hh,lossless,alpha);
+        if(lossless){image_set_error("WebP is lossless and this decoder path rejects lossless input: %dx%d",ww,hh);return 0;}
+        if(ww<=0||hh<=0){image_set_error("WebP dimensions invalid: %dx%d",ww,hh);return 0;}
         unsigned char *rgba=twp_read_from_memory((void*)data,(int)len,&ww,&hh,twp_FORMAT_RGBA,0);
-        if(!rgba){image_set_error("WebP pixel decode failed");return 0;}
+        if(!rgba){image_set_error("WebP pixel decode failed after info: %dx%d",ww,hh);return 0;}
         int step=1;
         if(max_w>0&&max_h>0)while((ww/step>max_w||hh/step>max_h)&&step<8)step*=2;
         while(((unsigned long long)ww*hh)/((unsigned long long)step*step)>2400000ULL&&step<8)step*=2;
         int rw=ww/step;if(rw<1)rw=1;int rh=hh/step;if(rh<1)rh=1;
-        uint32_t *out=(uint32_t*)malloc((size_t)rw*rh*4);
-        if(!out){image_set_error("WebP output allocation failed");free(rgba);return 0;}
-        for(int y=0;y<rh;y++){int sy=y*step;if(sy>=hh)sy=hh-1;for(int x=0;x<rw;x++){int sx=x*step;if(sx>=ww)sx=ww-1;const unsigned char*q=rgba+((size_t)sy*ww+sx)*4;out[(size_t)y*rw+x]=((uint32_t)q[3]<<24)|((uint32_t)q[2]<<16)|((uint32_t)q[1]<<8)|q[0];}}
+        image_set_error("WebP decoded RGBA: src=%dx%d step=%d dst=%dx%d rgba_bytes=%lu",ww,hh,step,rw,rh,(unsigned long)((size_t)ww*(size_t)hh*4));
+
+        /* When no downsampling is required, convert the decoder's RGBA buffer
+           in-place. This avoids requesting a second full image-sized buffer.
+           For step > 1, retain the separate output allocation because an
+           in-place vertical decimation would overwrite source rows that have
+           not yet been consumed. */
+        if(step==1){
+            uint32_t *out=(uint32_t*)rgba;
+            for(int y=hh-1;y>=0;y--){
+                for(int x=ww-1;x>=0;x--){
+                    const unsigned char *q=rgba+((size_t)y*(size_t)ww+(size_t)x)*4;
+                    out[(size_t)y*(size_t)ww+(size_t)x]=((uint32_t)q[3]<<24)|((uint32_t)q[2]<<16)|((uint32_t)q[1]<<8)|q[0];
+                }
+            }
+            *pixels=out;*w=rw;*h=rh;g_image_error[0]=0;return 1;
+        }
+
+        size_t out_bytes=(size_t)rw*(size_t)rh*4;
+        uint32_t *out=(uint32_t*)malloc(out_bytes);
+        if(!out){
+            image_set_error("WebP output allocation failed: src=%dx%d step=%d dst=%dx%d output_bytes=%lu rgba_bytes=%lu",ww,hh,step,rw,rh,(unsigned long)out_bytes,(unsigned long)((size_t)ww*(size_t)hh*4));
+            free(rgba);
+            return 0;
+        }
+        for(int y=0;y<rh;y++){
+            int sy=y*step;if(sy>=hh)sy=hh-1;
+            for(int x=0;x<rw;x++){
+                int sx=x*step;if(sx>=ww)sx=ww-1;
+                const unsigned char*q=rgba+((size_t)sy*(size_t)ww+(size_t)sx)*4;
+                out[(size_t)y*(size_t)rw+(size_t)x]=((uint32_t)q[3]<<24)|((uint32_t)q[2]<<16)|((uint32_t)q[1]<<8)|q[0];
+            }
+        }
         free(rgba);*pixels=out;*w=rw;*h=rh;g_image_error[0]=0;return 1;
     }
     if(len>=6 && (memcmp(data,"GIF87a",6)==0 || memcmp(data,"GIF89a",6)==0)){image_set_error("GIF format detected but GIF decoding is not implemented");return 0;}
