@@ -1,0 +1,50 @@
+name: Build NHPSP
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: pspdev/pspdev:latest
+    steps:
+      - name: Checkout NHPSP
+        uses: actions/checkout@v4
+
+      - name: Checkout tiny-webp source
+        uses: actions/checkout@v4
+        with:
+          repository: justus2510/tiny-webp
+          ref: master
+          path: third_party/tiny-webp-src
+          fetch-depth: 1
+
+      - name: Install tiny-webp header into source tree
+        run: |
+          test -s third_party/tiny-webp-src/tiny_webp.h
+          cp third_party/tiny-webp-src/tiny_webp.h third_party/tiny_webp.h
+          test -s third_party/tiny_webp.h
+
+      - name: Install PSP intraFont library
+        run: |
+          psp-pacman -Sy --noconfirm
+          psp-pacman -S --noconfirm libintrafont
+
+      - name: Build
+        run: make clean && make -j2
+
+      - name: Package Memory Stick layout
+        run: |
+          rm -rf artifact
+          mkdir -p artifact/PSP/GAME/NHPSP
+          cp EBOOT.PBP artifact/PSP/GAME/NHPSP/EBOOT.PBP
+          cp README.md TEST_PLAN.md artifact/
+
+      - name: Upload EBOOT
+        uses: actions/upload-artifact@v4
+        with:
+          name: NHPSP-EBOOT
+          path: artifact
