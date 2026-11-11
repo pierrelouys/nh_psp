@@ -39,19 +39,27 @@ int net_list_profiles(NetProfile *out, int max) {
     return n;
 }
 
+void (*net_progress_cb)(int state, long secs) = NULL;
+
 int net_connect_profile(int id) {
     int r, state = 0;
     /* Safe to call when not connected; needed when retrying another profile. */
     sceNetApctlDisconnect();
-    if ((r = sceNetApctlConnect(id)) < 0) { set_err("Connect request failed", r); return 0; }
+    unsigned int t0 = nh_ms(), last_change = t0;
+    int prev = -1;
+    nh_diag("WIFI connect profile=%d begin signal=%d%%", id, net_signal_percent());
+    if ((r = sceNetApctlConnect(id)) < 0) { set_err("Connect request failed", r); nh_diag("WIFI connect request failed 0x%08X", (unsigned)r); return 0; }
 
     for (int i = 0; i < 300; ++i) {            /* 30 s */
         if (!g_running) { snprintf(g_err, sizeof(g_err), "Cancelled"); return 0; }
         if ((r = sceNetApctlGetState(&state)) < 0) { set_err("Apctl state read failed", r); return 0; }
-        if (state == 4) return 1;              /* got IP */
+        if (state != prev) { nh_diag("WIFI state %d -> %d after %ums (previous state lasted %ums) signal=%d%%", prev, state, nh_ms() - t0, nh_ms() - last_change, net_signal_percent()); prev = state; last_change = nh_ms(); }
+        if (state == 4) { nh_diag("WIFI got IP after %ums signal=%d%%", nh_ms() - t0, net_signal_percent()); return 1; }   /* got IP */
+        if (net_progress_cb) net_progress_cb(state, i / 10);
         sceKernelDelayThread(100000);
     }
     sceNetApctlDisconnect();
+    nh_diag("WIFI timed out after %ums stuck in state %d", nh_ms() - t0, state);
     snprintf(g_err, sizeof(g_err), "Timed out waiting for an IP address");
     return 0;
 }

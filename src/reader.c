@@ -2,13 +2,6 @@
 #include "font.h"
 #include <malloc.h>
 
-static unsigned int reader_now_ms(void){return (unsigned int)(sceKernelGetSystemTimeLow()/1000u);}
-static int scroll_offset(const char *s,int w,int scale){
-    int total=font_width(scale,s); if(total<=w)return 0;
-    int gap=28,cycle=total+gap; unsigned int t=reader_now_ms();
-    if(t<700u)return 0;
-    return (int)(((t-700u)/90u)%cycle);
-}
 
 static void draw_reader(const uint32_t *pix,int iw,int ih,int page,int total,int zoom,int panx,int pany,int full,int diagnostics){
     ui_clear(0xFF000000);
@@ -29,7 +22,7 @@ static void draw_reader(const uint32_t *pix,int iw,int ih,int page,int total,int
     ui_fill_rect(0,0,210,20,0xCC000000);char b[96];snprintf(b,sizeof(b),"%d/%d %s",page+1,total,full?"FULL":"THUMB");font_draw(6,3,1,b,0xFFFFFFFF);
     if(zoom>0){snprintf(b,sizeof(b),"%d%%",(int[]){50,65,80,100}[zoom-1]);ui_fill_rect(150,0,55,20,0xCC000000);font_draw(156,3,1,b,0xFFFFFFFF);}
     if(diagnostics){
-        ui_fill_rect(0,250,480,22,0xE0000000);
+        ui_fill_rect(0,246,480,26,0xE0000000);
         char d[112];
         struct mallinfo mi=mallinfo();
         size_t heap_total=(mi.arena>0)?(size_t)mi.arena:0;
@@ -40,7 +33,7 @@ static void draw_reader(const uint32_t *pix,int iw,int ih,int page,int total,int
                  (double)heap_total/(1024.0*1024.0),
                  (double)heap_free/(1024.0*1024.0),
                  http_current_download_kbps());
-        font_draw(5,253,1,d,0xFFFFFFFF);
+        font_draw(8,249,1,d,0xFFFFFFFF);
     }
     ui_present();
 }
@@ -78,12 +71,14 @@ static int load_decoded_page_full(const GalleryInfo *info,int page,uint32_t **pi
     free(data);nh_log_page_step(info,page,ok?"full-open-success":"full-open-failure",ok?"full image decoded":"full image could not be decoded");return ok;
 }
 
-static void draw_gallery_detail(const GalleryInfo *info,const uint32_t *cover,int cw,int ch){
+static void draw_gallery_detail(int id,const GalleryInfo *info,const uint32_t *cover,int cw,int ch){
     ui_clear(0xFF0D0E12);
     if(cover){int w=112,h=168;if((long)cw*h>(long)ch*w)h=(int)((long)ch*w/cw);else w=(int)((long)cw*h/ch);ui_draw_bitmap(cover,cw,ch,12+(112-w)/2,24+(168-h)/2,w,h);}else ui_fill_rect(12,24,112,168,0xFF24262C);
-    int tx=140,tw=326;int total=font_width(1,info->title);if(total>tw)font_draw_box_wrap(tx,20,tw,1,info->title,0xFFFFFFFF,scroll_offset(info->title,tw,1),28);else font_draw_box(tx,20,tw,1,info->title,0xFFFFFFFF,0);
-    char b[64];snprintf(b,sizeof(b),"%d pages",info->num_pages);font_draw(140,48,1,b,0xFFFFFFFF);snprintf(b,sizeof(b),"Gallery %d",info->media_id);font_draw(140,64,1,b,0xFFAAAAAA);
-    font_draw(140,194,1,SYM_CROSS " Open",0xFFFFFFFF);font_draw(220,194,1,SYM_SQUARE " Jump",0xFFFFFFFF);font_draw(305,194,1,SYM_TRIANGLE " Back",0xFFAAAAAA);
+    int tx=140,tw=326;ui_draw_marquee(tx,20,tw,1,info->title,0xFFFFFFFF);
+    char b[64];snprintf(b,sizeof(b),"%d pages",info->num_pages);font_draw(140,56,1,b,0xFFFFFFFF);snprintf(b,sizeof(b),"Gallery %d",info->media_id);font_draw(140,78,1,b,0xFFAAAAAA);
+    int fav=fav_has(id);
+    if(fav)font_draw(140,100,1,"FAVORITE",0xFF37C8FF);
+    font_draw(140,208,1,SYM_CROSS " Open",0xFFFFFFFF);font_draw(222,208,1,fav?SYM_SQUARE " Unfavorite":SYM_SQUARE " Favorite",0xFFFFFFFF);font_draw(370,208,1,SYM_TRIANGLE " Back",0xFFAAAAAA);
     ui_present();
 }
 
@@ -94,10 +89,10 @@ static int gallery_detail_run(int id,GalleryInfo *out_info){
     if(nh_download_cover_memory(&info,&cover_data,&cover_len)){image_load_memory(cover_data,cover_len,&cover,&cw,&ch,260,230);free(cover_data);}
     ui_wait_buttons_released();
     for(;;){
-        draw_gallery_detail(&info,cover,cw,ch);uint32_t pressed=0,held=0;int ax=0,ay=0;ui_read_input(&pressed,&held,&ax,&ay);(void)held;(void)ax;(void)ay;
+        draw_gallery_detail(id,&info,cover,cw,ch);uint32_t pressed=0,held=0;int ax=0,ay=0;ui_read_input(&pressed,&held,&ax,&ay);(void)held;(void)ax;(void)ay;
         if(pressed&PSP_CTRL_TRIANGLE){image_free(cover);return 0;}
         if(pressed&PSP_CTRL_CROSS){image_free(cover);if(out_info)*out_info=info;return 1;}
-        if(pressed&PSP_CTRL_SQUARE){int nid=ui_gallery_number(id);if(nid>0){image_free(cover);return gallery_detail_run(nid,out_info);}}
+        if(pressed&PSP_CTRL_SQUARE)fav_toggle_confirm(id);
     }
 }
 

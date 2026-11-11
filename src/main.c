@@ -29,6 +29,14 @@ static void setup_callbacks(void) {
  * user pick. A failed connection goes back to the picker (or retries, if
  * there is only one). Returns 1 once we have an IP, 0 after showing an error
  * screen (caller waits for Triangle), -1 if the user already chose to quit. */
+static const char *g_conn_name = "";
+static void conn_progress(int state, long secs) {
+    const char *what = state == 1 ? "Searching for network..." :
+                       state == 2 ? "Joining network..." :
+                       state == 3 ? "Getting IP address..." : "Connecting...";
+    ui_connect_status(g_conn_name, what, net_signal_percent(), secs);
+}
+
 static int connect_wifi(void) {
     static NetProfile profiles[NET_MAX_PROFILES];
     static char labels[NET_MAX_PROFILES][NET_NAME_MAX + 8];
@@ -58,10 +66,16 @@ static int connect_wifi(void) {
             idx = ui_pick_list("WI-FI NETWORK", SYM_CROSS " Connect   Up/Down Move   " SYM_TRIANGLE " Quit", label_ptrs, n);
             if (idx < 0) return -1;
         }
-        char m[160];
-        snprintf(m, sizeof(m), "Connecting to\n%s ...", profiles[idx].name);
-        ui_message("NHPSP", m);
-        if (net_connect_profile(profiles[idx].id)) return 1;
+        g_conn_name = profiles[idx].name;
+        ui_connect_status(g_conn_name, "Connecting...", net_signal_percent(), 0);
+        net_progress_cb = conn_progress;
+        int connected = net_connect_profile(profiles[idx].id);
+        net_progress_cb = NULL;
+        if (connected) {
+            ui_connect_status(g_conn_name, "Connected", net_signal_percent(), 0);
+            sceKernelDelayThread(1200000);
+            return 1;
+        }
         if (!g_running) return -1;
 
         char err[300];
@@ -89,7 +103,7 @@ static int run_gallery_browser(const char *title, int mode){
     for(;;){
         ui_message("NHPSP",mode==1?"Loading popular galleries...":"Loading latest galleries...");
         Gallery next[MAX_GALLERIES];memset(next,0,sizeof(next));
-        int next_count=mode==1?nh_fetch_popular(page,next,MAX_GALLERIES):nh_fetch_latest(page,next,MAX_GALLERIES);
+        int next_count=mode==1?nh_fetch_popular(next,MAX_GALLERIES):nh_fetch_latest(page,next,MAX_GALLERIES);
         if(next_count<=0){
             char err[300];
             snprintf(err,sizeof(err),"%s failed.\n%s\n\nDetails: %s\n\n" SYM_CROSS " retry   " SYM_TRIANGLE " back",title,nh_last_error(),nh_path("errors.log"));
@@ -103,15 +117,16 @@ static int run_gallery_browser(const char *title, int mode){
         if(selected>=count)selected=count-1;
 
         for(;;){
-            ui_home(galleries,count,selected,page,title);
+            ui_home(galleries,count,selected,mode==1?0:page,title);
             int a=ui_poll();if(!a)continue;
             if(a&PSP_CTRL_TRIANGLE){nh_free_galleries(galleries,count);return 0;}
-            if(a&PSP_CTRL_LTRIGGER){if(page>1){page--;selected=0;break;}}
-            else if(a&PSP_CTRL_RTRIGGER){page++;selected=0;break;}
+            if(a&PSP_CTRL_LTRIGGER){if(mode!=1&&page>1){page--;selected=0;break;}}
+            else if(a&PSP_CTRL_RTRIGGER){if(mode!=1){page++;selected=0;break;}}
             else if(a&PSP_CTRL_LEFT){if((selected&1)==1)selected--;}
             else if(a&PSP_CTRL_RIGHT){if((selected&1)==0&&selected+1<count)selected++;}
             else if(a&PSP_CTRL_UP){if(selected>=2)selected-=2;}
             else if(a&PSP_CTRL_DOWN){if(selected+2<count)selected+=2;}
+            else if(a&PSP_CTRL_SQUARE){fav_toggle_confirm(galleries[selected].id);}
             else if(a&PSP_CTRL_CROSS){ui_wait_buttons_released();reader_run(&galleries[selected]);}
         }
     }
@@ -185,7 +200,85 @@ static int run_search_browser(const char *query){
             else if(a&PSP_CTRL_RIGHT){if((selected&1)==0&&selected+1<shown_count)selected++;}
             else if(a&PSP_CTRL_UP){if(selected>=2)selected-=2;}
             else if(a&PSP_CTRL_DOWN){if(selected+2<shown_count)selected+=2;}
+            else if(a&PSP_CTRL_SQUARE){fav_toggle_confirm(shown[selected].id);}
             else if(a&PSP_CTRL_CROSS){ui_wait_buttons_released();reader_run(&shown[selected]);}
+        }
+    }
+}
+
+/* Favorites are just saved ids (favorites.txt); titles and covers are fetched
+ * for the 4 on screen. Newest favorite first. Square removes the selected one. */
+static int run_favorites_browser(void){
+    Gallery shown[MAX_GALLERIES];
+    memset(shown,0,sizeof(shown));
+    int shown_count=0,page=1,selected=0;
+    for(;;){
+        int n=fav_count();
+        if(n==0){
+            nh_free_galleries(shown,shown_count);
+            ui_message("FAVORITES","No favorites yet.\n\nPress " SYM_SQUARE " on any gallery to add it.\n\n" SYM_TRIANGLE " back");
+            ui_wait_exit();return 0;
+        }
+        int pages=(n+MAX_GALLERIES-1)/MAX_GALLERIES;
+        if(page>pages)page=pages;
+        if(page<1)page=1;
+        nh_free_galleries(shown,shown_count);
+        memset(shown,0,sizeof(shown));
+        shown_count=n-(page-1)*MAX_GALLERIES;
+        if(shown_count>MAX_GALLERIES)shown_count=MAX_GALLERIES;
+        for(int i=0;i<shown_count;i++){
+            char m[64];snprintf(m,sizeof(m),"Loading favorite %d/%d...",i+1,shown_count);
+            ui_message("NHPSP",m);
+            nh_fetch_favorite(fav_get(n-1-((page-1)*MAX_GALLERIES+i)),&shown[i]);
+        }
+        if(selected>=shown_count)selected=shown_count-1;
+        if(selected<0)selected=0;
+        char title[48];snprintf(title,sizeof(title),"FAVORITES (%d)",n);
+        for(;;){
+            ui_home(shown,shown_count,selected,page,title);
+            int a=ui_poll();if(!a)continue;
+            if(a&PSP_CTRL_TRIANGLE){nh_free_galleries(shown,shown_count);return 0;}
+            if(a&PSP_CTRL_LTRIGGER){if(page>1){page--;selected=0;break;}}
+            else if(a&PSP_CTRL_RTRIGGER){if(page<pages){page++;selected=0;break;}}
+            else if(a&PSP_CTRL_LEFT){if((selected&1)==1)selected--;}
+            else if(a&PSP_CTRL_RIGHT){if((selected&1)==0&&selected+1<shown_count)selected++;}
+            else if(a&PSP_CTRL_UP){if(selected>=2)selected-=2;}
+            else if(a&PSP_CTRL_DOWN){if(selected+2<shown_count)selected+=2;}
+            else if(a&PSP_CTRL_SQUARE){int before=fav_count();fav_toggle_confirm(shown[selected].id);if(fav_count()!=before)break;}   /* reload without it */
+            else if(a&PSP_CTRL_CROSS){
+                ui_wait_buttons_released();
+                int before=fav_count();
+                reader_run(&shown[selected]);
+                if(fav_count()!=before)break;   /* changed in the detail page: reload */
+            }
+        }
+    }
+}
+
+/* Settings: fallback IP behavior, logging, and the three pinned IPs. */
+static void run_settings(void){
+    char labels[7][96];const char *ptrs[7];
+    int sel=0;
+    for(;;){
+        snprintf(labels[0],sizeof(labels[0]),"Always use fallback IPs: %s",settings_force_fallback()?"ON":"OFF");
+        snprintf(labels[1],sizeof(labels[1]),"Logging: %s",settings_logging()?"ON":"OFF");
+        for(int i=0;i<3;i++)snprintf(labels[2+i],sizeof(labels[0]),"%s IP: %s",settings_host(i),settings_ip(i));
+        snprintf(labels[5],sizeof(labels[5]),"Reset IPs to defaults");
+        for(int i=0;i<6;i++)ptrs[i]=labels[i];
+        sel=ui_pick_list_at("SETTINGS",SYM_CROSS " Change   Up/Down Move   " SYM_TRIANGLE " Back",ptrs,6,sel);
+        if(sel<0)return;
+        if(sel==0)settings_set_force_fallback(!settings_force_fallback());
+        else if(sel==1)settings_set_logging(!settings_logging());
+        else if(sel>=2&&sel<=4){
+            int h=sel-2;char ip[16];snprintf(ip,sizeof(ip),"%s",settings_ip(h));
+            char title[48];snprintf(title,sizeof(title),"IP: %s",settings_host(h));
+            while(ui_text_input(title,ip,sizeof(ip))){
+                if(settings_set_ip(h,ip))break;
+                if(ui_error_choice("Not a valid IPv4 address.\n\n" SYM_CROSS " edit   " SYM_TRIANGLE " cancel")!=PSP_CTRL_CROSS)break;
+            }
+        }
+        else if(sel==5){
+            if(ui_error_choice("Reset all three IPs to defaults?\n\n" SYM_CROSS " yes   " SYM_TRIANGLE " no")==PSP_CTRL_CROSS)settings_reset_ips();
         }
     }
 }
@@ -199,22 +292,15 @@ static int normal_app(void) {
         else if(choice==2){
             if(ui_text_input("SEARCH",query,sizeof(query)))run_search_browser(query);
         }
-        else if(choice==3){
-            int id=ui_gallery_number(0);
-            if(id>0){
-                Gallery direct;memset(&direct,0,sizeof(direct));
-                direct.id=id;
-                snprintf(direct.title,sizeof(direct.title),"Gallery %d",id);
-                ui_wait_buttons_released();
-                reader_run(&direct);
-            }
-        }
+        else if(choice==3){run_favorites_browser();}
+        else if(choice==4){run_settings();}
         else return 0;
     }
 }
 
 int main(int argc, char **argv) {
     nh_paths_init(argc > 0 ? argv[0] : NULL);
+    nh_diag_begin();
     setup_callbacks();
     sceCtrlSetSamplingCycle(0);
     sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
@@ -235,6 +321,7 @@ int main(int argc, char **argv) {
         ui_wait_exit(); ui_shutdown(); sceKernelExitGame(); return 0;
     }
 
+    nh_diag("APP network up, entering main menu");
     normal_app();
 
     http_shutdown();

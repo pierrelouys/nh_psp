@@ -38,14 +38,41 @@ static void fit_ellipsis(char *out,size_t cap,const char *s,int maxw,int scale){
     while(n>0){n=utf8_prev(out,n);out[n]=0;char tmp[192];snprintf(tmp,sizeof(tmp),"%s%s",out,dots);if(font_width(scale,tmp)<=maxw){snprintf(out,cap,"%s",tmp);return;}}
     out[0]=0;
 }
-static int scroll_px_for(const char *s,int maxw,int scale){
-    int total=font_width(scale,s);if(total<=maxw)return 0;
-    int gap=32,cycle=total+gap;unsigned int t=now_ms();
-    if(t<900u)return 0;
-    return (int)(((t-900u)/90u)%cycle);
+/* Footer bar: 26 px tall, text sits ~4 px clear of the bottom edge. */
+enum{FOOT_Y=246,FOOT_H=26,FOOT_TY=249};
+static void draw_footer(const char *text){
+    ui_fill_rect(0,FOOT_Y,480,FOOT_H,0xFF17191E);
+    font_draw(10,FOOT_TY,1,text,0xFF999999);
+}
+static int utf8_next_idx(const char *s,int i){i++;while(s[i]&&((unsigned char)s[i]&0xC0)==0x80)i++;return i;}
+/* Scrolling text that can never leave its box. Rather than trusting the GPU
+ * scissor, only whole glyphs that fit inside [x, x+w) are ever submitted. */
+void ui_draw_marquee(int x,int y,int w,int scale,const char *s,uint32_t color){
+    if(!s||!*s)return;
+    if(font_width(scale,s)<=w){font_draw_box(x,y,w,scale,s,color,0);return;}
+    char dbl[400],tmp[400];
+    snprintf(dbl,sizeof(dbl),"%.160s    %.160s",s,s);
+    snprintf(tmp,sizeof(tmp),"%.160s    ",s);
+    int cycle=font_width(scale,tmp);if(cycle<1)cycle=1;
+    unsigned int t=now_ms();
+    int off=t<900u?0:(int)(((t-900u)/30u)%(unsigned)cycle);
+    int i=0,pw=0;
+    while(dbl[i]){
+        memcpy(tmp,dbl,(size_t)i);tmp[i]=0;pw=font_width(scale,tmp);
+        if(pw>=off)break;
+        i=utf8_next_idx(dbl,i);
+    }
+    int x0=x+(pw>off?pw-off:0),avail=w-(x0-x),j=i;
+    while(dbl[j]){
+        int nj=utf8_next_idx(dbl,j);
+        memcpy(tmp,dbl+i,(size_t)(nj-i));tmp[nj-i]=0;
+        if(font_width(scale,tmp)>avail)break;
+        j=nj;
+    }
+    if(j>i){memcpy(tmp,dbl+i,(size_t)(j-i));tmp[j-i]=0;font_draw_box(x0,y,avail,scale,tmp,color,0);}
 }
 static void draw_title_cell(int x,int y,int w,int scale,const char *title,int selected){
-    if(selected && font_width(scale,title)>w){font_draw_box_wrap(x,y,w,scale,title,0xFFFFFFFF,scroll_px_for(title,w,scale),28);}
+    if(selected && font_width(scale,title)>w){ui_draw_marquee(x,y,w,scale,title,0xFFFFFFFF);}
     else{char b[192];fit_ellipsis(b,sizeof(b),title,w,scale);font_draw_box(x,y,w,scale,b,0xFFFFFFFF,0);}
 }
 
@@ -67,28 +94,28 @@ static void draw_signal_bars(int x,int y,int pct){
     int lit=pct<=0?0:pct>=75?4:pct>=50?3:pct>=25?2:1;
     for(int i=0;i<4;i++){int h=4+i*3;ui_fill_rect(x+i*6,y+12-h,4,h,i<lit?0xFF5CD68A:0xFF3A3D45);}
 }
-enum{PANEL_H=76,PANEL_Y=268-PANEL_H};
+enum{PANEL_H=80,PANEL_Y=264-PANEL_H};
 static void draw_info_panel(const LoadInfo *li){
     char speed[24],size[56],el[16],sig[20];
     fmt_loadinfo(li,speed,sizeof(speed),size,sizeof(size),el,sizeof(el),sig,sizeof(sig));
     int y0=PANEL_Y;
     ui_fill_rect(12,y0,456,PANEL_H,0xFF17191E);
-    font_draw_box(20,y0+6,440,1,(li->activity&&*li->activity)?li->activity:"Working",0xFFFFFFFF,0);
-    ui_fill_rect(20,y0+26,440,8,0xFF2B2E36);
+    font_draw_box(20,y0+5,440,1,(li->activity&&*li->activity)?li->activity:"Working",0xFFFFFFFF,0);
+    ui_fill_rect(20,y0+25,440,8,0xFF2B2E36);
     if(li->total>0&&li->bytes>=0){
         int w=(int)((long long)li->bytes*440/li->total);if(w>440)w=440;
-        ui_fill_rect(20,y0+26,w,8,0xFF4682D2);
+        ui_fill_rect(20,y0+25,w,8,0xFF4682D2);
     }else{   /* size unknown: sliding segment so it never looks frozen */
         int seg=80,pos=(int)((now_ms()/6u)%(unsigned)(440+seg))-seg;
         int x0=pos<0?0:pos,x1=pos+seg>440?440:pos+seg;
-        if(x1>x0)ui_fill_rect(20+x0,y0+26,x1-x0,8,0xFF4682D2);
+        if(x1>x0)ui_fill_rect(20+x0,y0+25,x1-x0,8,0xFF4682D2);
     }
-    font_draw(20,y0+42,1,speed,0xFFDDDDDD);
-    font_draw(140,y0+42,1,size,0xFFDDDDDD);
-    font_draw(410,y0+42,1,el,0xFFAAAAAA);
+    font_draw(20,y0+38,1,speed,0xFFDDDDDD);
+    font_draw(140,y0+38,1,size,0xFFDDDDDD);
+    font_draw(410,y0+38,1,el,0xFFAAAAAA);
     int pct=net_signal_percent();
     draw_signal_bars(20,y0+58,pct);
-    font_draw(50,y0+58,1,sig,0xFFAAAAAA);
+    font_draw(50,y0+56,1,sig,0xFFAAAAAA);
 }
 static void draw_scroll_bar(const LoadInfo *li){
     char speed[24],size[56],el[16],sig[20],bar[120];
@@ -98,13 +125,13 @@ static void draw_scroll_bar(const LoadInfo *li){
     char buf[192];size_t n=0;buf[0]=0;
     char piece[130];snprintf(piece,sizeof(piece),"%.100s   |   ",bar);size_t pl=strlen(piece);
     do{if(n+pl>=sizeof(buf))break;memcpy(buf+n,piece,pl);n+=pl;buf[n]=0;}while(font_width(1,buf)<520);
-    ui_fill_rect(0,250,480,22,0xFF17191E);
-    font_draw_box_wrap(0,253,480,1,buf,0xFFB8D4FF,(int)((now_ms()*50u)/1000u),4);
+    ui_fill_rect(0,FOOT_Y,480,FOOT_H,0xFF17191E);
+    font_draw_box_wrap(0,FOOT_TY,480,1,buf,0xFFB8D4FF,(int)((now_ms()*50u)/1000u),4);
 }
 static void draw_message(const char *title,const char *message,const LoadInfo *li){
-    ui_clear(0xFF0F1014);font_draw_box(12,8,456,2,title,0xFFFFFFFF,0);
-    int y=38;char line[96];const char *p=message?message:"";
-    while(*p&&y<250){int n=0;while(p[n]&&p[n]!='\n'&&n<(int)sizeof(line)-1)n++;memcpy(line,p,(size_t)n);line[n]=0;char b[96];fit_ellipsis(b,sizeof(b),line,456,1);font_draw(12,y,1,b,0xFFFFFFFF);y+=15;p+=n;if(*p=='\n')p++;}
+    ui_clear(0xFF0F1014);font_draw_box(12,10,456,2,title,0xFFFFFFFF,0);
+    int y=42;char line[96];const char *p=message?message:"";
+    while(*p&&y<FOOT_Y-4){int n=0;while(p[n]&&p[n]!='\n'&&n<(int)sizeof(line)-1)n++;memcpy(line,p,(size_t)n);line[n]=0;char b[96];fit_ellipsis(b,sizeof(b),line,456,1);font_draw(12,y,1,b,0xFFFFFFFF);y+=18;p+=n;if(*p=='\n')p++;}
     if(li){
         if(y<=PANEL_Y-4)draw_info_panel(li);   /* room: show the full panel */
         else draw_scroll_bar(li);              /* tight: fall back to the marquee */
@@ -112,6 +139,7 @@ static void draw_message(const char *title,const char *message,const LoadInfo *l
     g_msg_screen=1;
 }
 void ui_message(const char *title,const char *message){
+    {char one[120];snprintf(one,sizeof(one),"%s",message?message:"");for(char *q=one;*q;q++)if(*q=='\n')*q=' ';nh_diag("UI screen \"%s\": %s",title?title:"",one);}
     snprintf(g_msg_title,sizeof(g_msg_title),"%s",title?title:"");
     snprintf(g_msg_body,sizeof(g_msg_body),"%s",message?message:"");
     draw_message(g_msg_title,g_msg_body,NULL);ui_present();
@@ -127,61 +155,57 @@ void ui_loading_note(const char *text){
 void ui_wait_buttons_released(void){SceCtrlData pad;for(;;){sceCtrlReadBufferPositive(&pad,1);if(pad.Buttons==0)break;sceKernelDelayThread(30000);}g_last_buttons=0;sceKernelDelayThread(120000);}
 int ui_error_choice(const char *message){ui_message("NHPSP",message);ui_wait_buttons_released();for(;;){SceCtrlData pad;sceCtrlReadBufferPositive(&pad,1);uint32_t b=pad.Buttons,pressed=b&~g_last_buttons;g_last_buttons=b;if(pressed&PSP_CTRL_CROSS){sceKernelDelayThread(120000);return PSP_CTRL_CROSS;}if(pressed&PSP_CTRL_TRIANGLE){sceKernelDelayThread(120000);return PSP_CTRL_TRIANGLE;}sceKernelDelayThread(30000);}}
 int ui_main_menu(void){
-    static const char *items[] = {"POPULAR GALLERIES","LATEST GALLERIES","SEARCH","ARBITRARY GALLERY","EXIT"};
-    enum{N=5};
+    static const char *items[] = {"POPULAR GALLERIES","LATEST GALLERIES","SEARCH","FAVORITES","SETTINGS","EXIT"};
+    enum{N=6};
     int selected=0;
     ui_wait_buttons_released();
     for(;;){
         ui_clear(0xFF0D0E12);
         font_draw(12,10,2,"NHPSP",0xFFFFFFFF);
-        font_draw(12,38,1,"SELECT SOURCE",0xFFAAAAAA);
         for(int i=0;i<N;i++){
-            int y=60+i*37;
-            ui_fill_rect(18,y-4,444,30,i==selected?0xFF4682D2:0xFF24262C);
-            font_draw(30,y+3,1,items[i],0xFFFFFFFF);
+            int y=52+i*31;
+            ui_fill_rect(18,y,444,27,i==selected?0xFF4682D2:0xFF24262C);
+            font_draw(30,y+5,1,items[i],0xFFFFFFFF);
         }
-        ui_fill_rect(0,250,480,22,0xFF17191E);
-        font_draw(12,252,1,SYM_CROSS " Select   Up/Down Move",0xFF999999);
+        draw_footer(SYM_CROSS " Select   Up/Down Move");
         ui_present();
         int p=ui_poll();
         if(!p)continue;
         if(p&PSP_CTRL_UP){if(--selected<0)selected=N-1;}
         else if(p&PSP_CTRL_DOWN){if(++selected>=N)selected=0;}
-        else if(p&PSP_CTRL_TRIANGLE)return N-1;
         else if(p&PSP_CTRL_CROSS)return selected;
     }
 }
 
 /* Software keyboard: no GU, no extra libraries, no allocations. */
 int ui_text_input(const char *title,char *buf,size_t cap){
-    static const char rows[4][11]={"1234567890","qwertyuiop","asdfghjkl-","zxcvbnm_:\""};
-    static const char *bottom[4]={"SPACE","DEL","CLEAR","SEARCH"};
-    enum{COLS=10,CW=44,CH=32,GX=20,GY=72};
+    static const char rows[4][11]={"1234567890","qwertyuiop","asdfghjkl-","zxcvbnm.:\""};
+    static const char *bottom[4]={"SPACE","DEL","CLEAR","OK"};
+    enum{COLS=10,CW=44,CH=30,GX=20,GY=72,STEP=33};
     size_t len=strlen(buf);
     int row=1,col=0;
     ui_wait_buttons_released();
     for(;;){
         ui_clear(0xFF101217);
-        font_draw(12,8,2,title,0xFFFFFFFF);
-        ui_fill_rect(12,38,456,26,0xFF24262C);
+        font_draw(12,6,2,title,0xFFFFFFFF);
+        ui_fill_rect(12,38,456,28,0xFF24262C);
         char shown[160];
         const char *t=buf;
         while(font_width(1,t)>420&&*t)t++;     /* show the tail if it overflows */
         snprintf(shown,sizeof(shown),"%s_",t);
-        font_draw(20,45,1,shown,0xFFFFFFFF);
+        font_draw(20,44,1,shown,0xFFFFFFFF);
         for(int r=0;r<4;r++)for(int c=0;c<COLS;c++){
-            int x=GX+c*CW,y=GY+r*(CH+4);
+            int x=GX+c*CW,y=GY+r*STEP;
             ui_fill_rect(x,y,CW-4,CH,(r==row&&c==col)?0xFF4682D2:0xFF24262C);
             char b[2]={rows[r][c],0};
-            font_draw(x+16,y+11,1,b,0xFFFFFFFF);
+            font_draw(x+16,y+8,1,b,0xFFFFFFFF);
         }
         for(int c=0;c<4;c++){
-            int x=GX+c*110,y=GY+4*(CH+4);
+            int x=GX+c*110,y=GY+4*STEP;
             ui_fill_rect(x,y,106,CH,(row==4&&c==col)?0xFF4682D2:0xFF24262C);
-            font_draw(x+53-font_width(1,bottom[c])/2,y+11,1,bottom[c],0xFFFFFFFF);
+            font_draw(x+53-font_width(1,bottom[c])/2,y+8,1,bottom[c],0xFFFFFFFF);
         }
-        ui_fill_rect(0,250,480,22,0xFF17191E);
-        font_draw(12,252,1,SYM_CROSS " Type  " SYM_SQUARE " Space  " SYM_CIRCLE " Del  START Go  " SYM_TRIANGLE " Cancel",0xFF999999);
+        draw_footer(SYM_CROSS " Type  " SYM_SQUARE " Space  " SYM_CIRCLE " Del  START Go  " SYM_TRIANGLE " Cancel");
         ui_present();
         int p=ui_poll();
         if(!p)continue;
@@ -211,25 +235,25 @@ int ui_text_input(const char *title,char *buf,size_t cap){
     }
 }
 
-int ui_pick_list(const char *title,const char *hint,const char *const *labels,int count){
-    enum{ROW_H=28,TOP=40,VISIBLE=7};
-    int sel=0,first=0;
+int ui_pick_list(const char *title,const char *hint,const char *const *labels,int count){return ui_pick_list_at(title,hint,labels,count,0);}
+int ui_pick_list_at(const char *title,const char *hint,const char *const *labels,int count,int start){
+    enum{ROW_H=29,TOP=42,VISIBLE=7};
+    int sel=(start>=0&&start<count)?start:0,first=0;
     ui_wait_buttons_released();
     for(;;){
         if(sel<first)first=sel;
         if(sel>=first+VISIBLE)first=sel-VISIBLE+1;
         ui_clear(0xFF0D0E12);
-        font_draw(12,10,2,title,0xFFFFFFFF);
+        font_draw(12,8,2,title,0xFFFFFFFF);
         for(int i=0;i<VISIBLE&&first+i<count;i++){
             int idx=first+i,y=TOP+i*ROW_H;
             ui_fill_rect(12,y,456,ROW_H-4,idx==sel?0xFF4682D2:0xFF24262C);
             char b[96];fit_ellipsis(b,sizeof(b),labels[idx],432,1);
-            font_draw(22,y+7,1,b,0xFFFFFFFF);
+            font_draw(22,y+6,1,b,0xFFFFFFFF);
         }
-        if(first>0)font_draw(460,TOP-12,1,"^",0xFFBBBBBB);
-        if(first+VISIBLE<count)font_draw(460,TOP+VISIBLE*ROW_H-6,1,"v",0xFFBBBBBB);
-        ui_fill_rect(0,250,480,22,0xFF17191E);
-        font_draw(12,252,1,hint?hint:SYM_CROSS " Select   Up/Down Move   " SYM_TRIANGLE " Cancel",0xFF999999);
+        if(first>0)font_draw(460,TOP-14,1,"^",0xFFBBBBBB);
+        if(first+VISIBLE<count)font_draw(460,TOP+VISIBLE*ROW_H-8,1,"v",0xFFBBBBBB);
+        draw_footer(hint?hint:SYM_CROSS " Select   Up/Down Move   " SYM_TRIANGLE " Cancel");
         ui_present();
         int p=ui_poll();
         if(!p)continue;
@@ -240,15 +264,13 @@ int ui_pick_list(const char *title,const char *hint,const char *const *labels,in
     }
 }
 
-static int keypad_digit(int k){static const int d[12]={1,2,3,4,5,6,7,8,9,-1,0,-1};return d[k];}
-int ui_gallery_number(int initial){char num[12];snprintf(num,sizeof(num),"%d",initial>0?initial:0);int len=initial>0?(int)strlen(num):0,sel=0;ui_wait_buttons_released();for(;;){ui_clear(0xFF101217);font_draw(12,10,2,"OPEN GALLERY",0xFFFFFFFF);font_draw(14,38,1,"Gallery number",0xFFBBBBBB);ui_fill_rect(12,54,456,30,0xFF24262C);font_draw_box(20,64,430,2,num[0]?num:"_",0xFFFFFFFF,0);for(int k=0;k<12;k++){int col=k%3,row=k/3,x=112+col*86,y=96+row*36;if(k==sel)ui_fill_rect(x-4,y-3,70,30,0xFF4682D2);char b[4];int d=keypad_digit(k);if(d<0)snprintf(b,sizeof(b),k==9?"<":"OK");else snprintf(b,sizeof(b),"%d",d);font_draw(x+26-(int)strlen(b)*4,y+6,1,b,0xFFFFFFFF);}ui_fill_rect(0,250,480,22,0xFF17191E);font_draw(12,252,1,SYM_CROSS " Open   " SYM_CIRCLE " Del   " SYM_TRIANGLE " Cancel",0xFF999999);ui_present();int p=ui_poll();if(!p)continue;if(p&PSP_CTRL_TRIANGLE)return -1;if(p&PSP_CTRL_UP){sel-=3;if(sel<0)sel+=12;}else if(p&PSP_CTRL_DOWN){sel+=3;if(sel>=12)sel-=12;}else if(p&PSP_CTRL_LEFT){sel--;if(sel<0)sel=11;}else if(p&PSP_CTRL_RIGHT){sel++;if(sel>=12)sel=0;}else if(p&PSP_CTRL_CIRCLE){if(len>0)num[--len]=0;}else if(p&PSP_CTRL_CROSS){int d=keypad_digit(sel);if(d<0&&sel==11){if(len>0)return atoi(num);}else if(d>=0&&len<6){if(len==0&&d==0)continue;num[len++]=(char)('0'+d);num[len]=0;}else if(d<0&&sel==9&&len>0)num[--len]=0;}}}
 
 void ui_home(const Gallery *g,int count,int selected,int page,const char *title){
     ui_clear(0xFF0D0E12);
-    font_draw(8,4,1,title?title:"GALLERIES",0xFFFFFFFF);
-    char pbuf[40];snprintf(pbuf,sizeof(pbuf),"%d",page);font_draw(452,4,1,pbuf,0xFFBBBBBB);
+    font_draw(8,5,1,title?title:"GALLERIES",0xFFFFFFFF);
+    if(page>0){char pbuf[40];snprintf(pbuf,sizeof(pbuf),"%d",page);font_draw(446,5,1,pbuf,0xFFBBBBBB);}
 
-    const int card_w=232,card_h=105, gap_x=8, gap_y=6, top=22;
+    const int card_w=232,card_h=104, gap_x=8, gap_y=6, top=26;
     for(int i=0;i<count;i++){
         int col=i&1,row=i>>1;
         int x=8+col*(card_w+gap_x),y=top+row*(card_h+gap_y);
@@ -269,16 +291,37 @@ void ui_home(const Gallery *g,int count,int selected,int page,const char *title)
             font_draw(x+19,y+43,2,"—",0xFF888888);
         }
 
-        draw_title_cell(x+72,y+8,150,1,g[i].title,i==selected);
+        draw_title_cell(x+72,y+10,150,1,g[i].title,i==selected);
         char idbuf[40];snprintf(idbuf,sizeof(idbuf),"%d",g[i].id);
-        font_draw(x+72,y+79,1,idbuf,0xFFAAAAAA);
+        font_draw(x+72,y+80,1,idbuf,0xFFAAAAAA);
+        if(fav_has(g[i].id))font_draw(x+190,y+80,1,"FAV",0xFF37C8FF);
     }
 
-    ui_fill_rect(0,250,480,22,0xFF17191E);
-    font_draw(8,252,1,SYM_CROSS " Open   L/R Page   " SYM_TRIANGLE " Back",0xFF999999);
+    draw_footer(page>0?SYM_CROSS " Open   L/R Page   " SYM_SQUARE " Favorite   " SYM_TRIANGLE " Back":SYM_CROSS " Open   " SYM_SQUARE " Favorite   " SYM_TRIANGLE " Back");
     ui_present();
 }
 
 int ui_poll(void){SceCtrlData pad;sceCtrlReadBufferPositive(&pad,1);uint32_t now=pad.Buttons,pressed=now&~g_last_buttons;g_last_buttons=now;if(pressed)sceKernelDelayThread(120000);else sceKernelDelayThread(30000);return(int)pressed;}
 void ui_read_input(uint32_t *pressed,uint32_t *held,int *analog_x,int *analog_y){SceCtrlData pad;sceCtrlReadBufferPositive(&pad,1);uint32_t now=pad.Buttons;if(pressed)*pressed=now&~g_last_buttons;if(held)*held=now;if(analog_x)*analog_x=(int)pad.Lx-128;if(analog_y)*analog_y=(int)pad.Ly-128;g_last_buttons=now;}
 void ui_wait_exit(void){ui_wait_buttons_released();for(;;){SceCtrlData pad;sceCtrlReadBufferPositive(&pad,1);if(pad.Buttons&PSP_CTRL_TRIANGLE){sceKernelDelayThread(120000);return;}sceKernelDelayThread(30000);}}
+
+/* Startup connection screen: live Wi-Fi signal while the PSP joins the network. */
+void ui_connect_status(const char *name,const char *status,int pct,long secs){
+    ui_clear(0xFF0F1014);
+    font_draw_box(12,10,456,2,"NHPSP",0xFFFFFFFF,0);
+    font_draw(12,52,1,"Connecting to",0xFFAAAAAA);
+    char b[96];fit_ellipsis(b,sizeof(b),name?name:"",456,1);
+    font_draw(12,72,1,b,0xFFFFFFFF);
+    font_draw(12,96,1,status?status:"",0xFFDDDDDD);
+    int lit=pct<=0?0:pct>=75?4:pct>=50?3:pct>=25?2:1;
+    for(int i=0;i<4;i++){int h=10+i*10;ui_fill_rect(20+i*22,172-h,16,h,i<lit?0xFF5CD68A:0xFF3A3D45);}
+    char sig[40];
+    if(pct>=0)snprintf(sig,sizeof(sig),"Signal strength %d%%",pct);else snprintf(sig,sizeof(sig),"Signal strength --");
+    font_draw(120,128,1,sig,0xFFFFFFFF);
+    ui_fill_rect(120,152,300,8,0xFF2B2E36);
+    if(pct>0)ui_fill_rect(120,152,pct>100?300:pct*3,8,0xFF5CD68A);
+    snprintf(b,sizeof(b),"%lds",secs);
+    font_draw(120,176,1,b,0xFFAAAAAA);
+    g_msg_screen=0;
+    ui_present();
+}

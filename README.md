@@ -4,9 +4,19 @@ Standalone PSP manga reader using nHentai API, native PSP networking, WebP VP8 d
 
 ## Navigation
 
-At startup the app shows a menu with Popular galleries, Latest galleries, Arbitrary gallery, and Exit. Gallery lists display 4 items per page. L/R changes pages, X opens the selected gallery, and Triangle returns to the startup menu.
+At startup the app shows a menu with Popular galleries, Latest galleries, Search, Favorites, Settings, and Exit (Triangle never exits from this menu). Gallery lists display 4 items per page. L/R changes pages, X opens the selected gallery, and Square toggles the selected gallery as a favorite (saved locally as `favorites.txt` next to the app, nothing online). Triangle returns to the startup menu.
 
 The latest-galleries endpoint is `https://nhentai.net/api/v2/galleries?page=%d&per_page=%d`; the popular browser uses the existing popular endpoint with the same pagination parameters.
+
+Popular galleries is a fixed list from a parameterless endpoint; the first 4 are shown, with no paging.
+
+## Network fallback and settings
+
+Requests use normal DNS first. If that cannot connect, the request is retried once with pinned IPs (via `CURLOPT_RESOLVE`; TLS still verifies the real hostname), and the fallback then stays on for the session. Settings (`settings.txt` next to the app) can force the fallback always, edit the three pinned IPs (nhentai.net, i., t.; defaults are the previous hardcoded values), and turn logging on/off. Removing a favorite asks for confirmation.
+
+## Diagnostics
+
+With Logging on, `diag.log` (next to the app, rewritten each run) is a timeline: every line is stamped in ms since launch. It records Wi-Fi state changes, each screen shown, every HTTP attempt (DNS / TCP / TLS / first-byte / transfer times, chunk gaps, signal, errors), fallback decisions, JSON parse times, thumbnail download vs decode, image decode time and heap. `errors.log` is unchanged.
 
 ## Current image behavior
 

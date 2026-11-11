@@ -99,7 +99,7 @@ static uint32_t *load_webp_mem(const unsigned char *data,size_t len,int*outw,int
 
 static int read_file(const char *path,unsigned char**data,size_t*len){FILE*fp=fopen(path,"rb");if(!fp)return 0;fseek(fp,0,SEEK_END);long n=ftell(fp);fseek(fp,0,SEEK_SET);if(n<=0||n>14*1024*1024){fclose(fp);return 0;}unsigned char*p=(unsigned char*)malloc((size_t)n);if(!p){fclose(fp);return 0;}if(fread(p,1,(size_t)n,fp)!=(size_t)n){free(p);fclose(fp);return 0;}fclose(fp);*data=p;*len=(size_t)n;return 1;}
 
-int image_load_memory(const unsigned char *data,size_t len,uint32_t**pixels,int*w,int*h,int max_w,int max_h){
+static int image_load_memory_impl(const unsigned char *data,size_t len,uint32_t**pixels,int*w,int*h,int max_w,int max_h){
     if(pixels)*pixels=NULL; if(w)*w=0; if(h)*h=0; g_image_error[0]=0;
     if(!data||!len){image_set_error("no input bytes");return 0;}
     image_set_error("unknown image format");
@@ -169,5 +169,14 @@ int image_load_memory(const unsigned char *data,size_t len,uint32_t**pixels,int*
     image_set_error("unknown image signature"); return 0;
 }
 
+int image_load_memory(const unsigned char *data,size_t len,uint32_t**pixels,int*w,int*h,int max_w,int max_h){
+    unsigned int t0=nh_ms();
+    nh_diag("DECODE start type=%s bytes=%lu max=%dx%d",image_detect_type(data,len),(unsigned long)len,max_w,max_h);
+    int ok=image_load_memory_impl(data,len,pixels,w,h,max_w,max_h);
+    if(ok)nh_diag("DECODE ok in %ums -> %dx%d (%lu KB of pixels)",nh_ms()-t0,w?*w:0,h?*h:0,(unsigned long)((w&&h)?((size_t)*w*(size_t)*h*4/1024):0));
+    else nh_diag("DECODE FAILED in %ums: %s",nh_ms()-t0,image_last_error());
+    nh_diag_mem("after-decode");
+    return ok;
+}
 int image_load_fit(const char*path,uint32_t**pixels,int*w,int*h){unsigned char*d=NULL;size_t n=0;if(!read_file(path,&d,&n))return 0;int ok=image_load_memory(d,n,pixels,w,h,480,272);free(d);return ok;}
 void image_free(uint32_t*pixels){free(pixels);}

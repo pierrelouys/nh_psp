@@ -75,11 +75,11 @@ void http_set_activity(const char *what);   /* shown in the bar while a transfer
 int ui_error_choice(const char *message);
 int ui_main_menu(void);
 void ui_home(const Gallery *g, int count, int selected, int page, const char *title);
-int ui_gallery_number(int initial);
 /* On-screen keyboard. buf holds the initial text and receives the result. Returns 1 on OK, 0 on cancel. */
 int ui_text_input(const char *title, char *buf, size_t cap);
 /* Scrollable list; returns the chosen index, or -1 on Triangle. */
 int ui_pick_list(const char *title, const char *hint, const char *const *labels, int count);
+int ui_pick_list_at(const char *title, const char *hint, const char *const *labels, int count, int start);
 void ui_wait_buttons_released(void);
 int ui_poll(void);
 void ui_read_input(uint32_t *pressed, uint32_t *held, int *analog_x, int *analog_y);
@@ -90,6 +90,8 @@ void ui_draw_bitmap(const uint32_t *pixels, int pw, int ph, int x, int y, int w,
 void ui_draw_bitmap_crop(const uint32_t *pixels, int pw, int ph, int sx, int sy, int sw, int sh, int x, int y, int w, int h);
 void ui_present(void);
 void font_draw(int x, int y, int scale, const char *s, uint32_t color);
+void ui_draw_marquee(int x,int y,int w,int scale,const char *s,uint32_t color);
+void ui_connect_status(const char *name,const char *status,int pct,long secs);
 void font_draw_box(int x, int y, int w, int scale, const char *s, uint32_t color, int scroll_px);
 int font_width(int scale, const char *s);
 
@@ -128,7 +130,7 @@ void nh_log_page_error(const GalleryInfo *info, int page, const char *stage, con
 void nh_log_page_step(const GalleryInfo *info, int page, const char *stage, const char *detail);
 
 int nh_fetch_latest(int page, Gallery *out, int max);
-int nh_fetch_popular(int page, Gallery *out, int max);
+int nh_fetch_popular(Gallery *out, int max);   /* fixed list, no paging */
 #define NH_SEARCH_MAX 32   /* >= results per API page (currently 25) */
 /* One API page of search results, metadata only (no thumbnails). Search pages
  * are fixed-size; num_pages/per_page/total come from the response. Returns the
@@ -149,10 +151,38 @@ typedef struct { int id; char name[NET_NAME_MAX]; } NetProfile;
 int net_start(void);                                   /* load modules + init stack */
 int net_list_profiles(NetProfile *out, int max);       /* saved connections, 1-based ids */
 int net_connect_profile(int id);                       /* 1 on success */
+extern void (*net_progress_cb)(int state, long secs);  /* called ~10x/s while connecting */
 void net_stop(void);
 int net_signal_percent(void);                          /* 0-100, or -1 if unknown; cached ~1 s */
 const char *net_last_error(void);
 extern volatile int g_running;                         /* main.c: cleared by the HOME exit callback */
+
+/* favorites.c: local list of gallery ids (favorites.txt next to the app). */
+int fav_has(int id);
+int fav_count(void);
+int fav_get(int index);
+int fav_toggle(int id);   /* returns 1 if now a favorite */
+int nh_fetch_favorite(int id, Gallery *out);   /* metadata + thumbnail; 1 on success */
+
+/* settings.c: settings.txt next to the app. */
+int settings_force_fallback(void);
+int settings_logging(void);
+void settings_set_force_fallback(int on);
+void settings_set_logging(int on);
+const char *settings_host(int i);          /* i: 0 nhentai.net, 1 i., 2 t. */
+const char *settings_ip(int i);
+const char *settings_default_ip(int i);
+int settings_valid_ip(const char *s);
+int settings_set_ip(int i, const char *ip);
+void settings_reset_ips(void);
+FILE *nh_log_fopen(const char *rel, const char *mode);   /* NULL when logging is off */
+int fav_toggle_confirm(int id);
+
+/* diag.c: timeline log (diag.log). nh_ms() is ms since app start. */
+unsigned int nh_ms(void);
+void nh_diag(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void nh_diag_mem(const char *tag);
+void nh_diag_begin(void);   /* asks before removing; returns 1 if now a favorite */
 
 int reader_run(const Gallery *g);
 int diagnostics_run(void);
