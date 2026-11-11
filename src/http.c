@@ -1,5 +1,7 @@
 #include "app.h"
 #include "http.h"
+#include <time.h>
+#include <sys/stat.h>
 
 static CURL *g_curl;
 static char g_error[256];
@@ -138,12 +140,129 @@ static struct curl_slist *add_psp_resolve(const char *url) {
 
 static void log_http_error(const char *url, CURLcode rc, long code, long os_errno,
                            const char *err, const char *primary_ip) {
-    FILE *fp = fopen("ms0:/PSP/GAME/NHPSP/errors.log", "ab");
+    FILE *fp = fopen(nh_path("errors.log"), "ab");
     if (!fp) return;
     fprintf(fp, "\n=== HTTP ERROR ===\nURL: %s\nCURL: %d (%s)\nHTTP: %ld\nOSERRNO: %ld\nIP: %s\nERROR: %s\n",
             url ? url : "", (int)rc, curl_easy_strerror(rc), code, os_errno,
             primary_ip ? primary_ip : "", err && *err ? err : "(none)");
     fclose(fp);
+}
+
+/* ---- TLS failure diagnostics -------------------------------------------
+ * curl's own error text is just "SSL peer certificate was not OK" and this
+ * libcurl build leaves CURLOPT_ERRORBUFFER empty. These helpers record what
+ * actually decides the outcome: mbedTLS's verify flags, the PSP's clock, the
+ * CA file on disk, and (once per session) the chain the server presents. */
+static const struct { unsigned long bit; const char *name; } k_x509_flags[] = {
+    {0x01,"EXPIRED"},{0x02,"REVOKED"},{0x04,"CN_MISMATCH"},{0x08,"NOT_TRUSTED"},
+    {0x10,"CRL_NOT_TRUSTED"},{0x20,"CRL_EXPIRED"},{0x40,"MISSING"},{0x80,"SKIP_VERIFY"},
+    {0x100,"OTHER"},{0x200,"NOT_YET_VALID"},{0x400,"KEY_USAGE"},{0x800,"EXT_KEY_USAGE"},
+    {0x1000,"NS_CERT_TYPE"},{0x2000,"BAD_HASH"},{0x4000,"BAD_KEY_TYPE"},{0x8000,"BAD_KEY_SIZE"},
+};
+
+static void x509_flags_str(unsigned long f, char *out, size_t n) {
+    out[0] = 0;
+    if (!f) { snprintf(out, n, "none reported"); return; }
+    for (size_t i = 0; i < sizeof(k_x509_flags)/sizeof(k_x509_flags[0]); ++i) {
+        if (!(f & k_x509_flags[i].bit)) continue;
+        size_t len = strlen(out);
+        snprintf(out + len, n - len, "%s%s", len ? "|" : "", k_x509_flags[i].name);
+        f &= ~k_x509_flags[i].bit;
+    }
+    if (f) { size_t len = strlen(out); snprintf(out + len, n - len, "%s0x%lX", len ? "|" : "", f); }
+}
+
+extern time_t __real_time(time_t *t);
+
+static int is_tls_error(CURLcode rc) {
+    return rc == CURLE_SSL_CONNECT_ERROR || rc == CURLE_PEER_FAILED_VERIFICATION ||
+           rc == CURLE_SSL_CERTPROBLEM || rc == CURLE_SSL_CACERT_BADFILE ||
+           rc == CURLE_SSL_CIPHER || rc == CURLE_SSL_ISSUER_ERROR;
+}
+
+/* Writes a block to errors.log and a one-line summary (for the on-screen
+ * error) into `summary`. Must run before the handle is reused. */
+static void tls_report(CURL *c, const char *url, CURLcode rc, const char *errbuf,
+                       const char *trace_file, char *summary, size_t sn) {
+    long vr = 0;
+    curl_easy_getinfo(c, CURLINFO_SSL_VERIFYRESULT, &vr);
+    char flags[200];
+    x509_flags_str((unsigned long)vr, flags, sizeof(flags));
+
+    time_t now = time(NULL);                 /* wrapped: RTC-based, see timefix.c */
+    time_t raw_now = __real_time(NULL);      /* what libc alone would have said */
+    struct tm *tmv = gmtime(&now);
+    char clock_full[40] = "unknown", clock_day[16] = "?";
+    if (tmv) {
+        strftime(clock_full, sizeof(clock_full), "%Y-%m-%d %H:%M:%S", tmv);
+        strftime(clock_day, sizeof(clock_day), "%Y-%m-%d", tmv);
+    }
+    long ca_size = -1;
+    struct stat st;
+    if (stat(nh_path("cacert.pem"), &st) == 0) ca_size = (long)st.st_size;
+    const curl_version_info_data *vi = curl_version_info(CURLVERSION_NOW);
+
+    snprintf(summary, sn, "cert check 0x%lX %s, PSP date %s", (unsigned long)vr, flags, clock_day);
+
+    FILE *fp = fopen(nh_path("errors.log"), "ab");
+    if (fp) {
+        fprintf(fp, "\n=== TLS FAILURE ===\nURL: %s\nCURL: %d (%s)\nerrbuf: %s\n"
+                    "mbedTLS verify flags: 0x%lX = %s%s\n"
+                    "PSP clock (RTC): %s  [epoch %ld]  (raw libc time(): %ld)\n"
+                    "cacert.pem: %ld bytes on disk, %lu embedded\n"
+                    "libcurl %s / %s\n"
+                    "verbose trace: %s\n",
+                url ? url : "", (int)rc, curl_easy_strerror(rc), errbuf && *errbuf ? errbuf : "(empty)",
+                (unsigned long)vr, flags, vr ? "" : "  (backend may not populate this)",
+                clock_full, (long)now, (long)raw_now, ca_size, (unsigned long)nh_ca_bundle_len,
+                vi && vi->version ? vi->version : "?", vi && vi->ssl_version ? vi->ssl_version : "?",
+                trace_file ? trace_file : "(none)");
+        fclose(fp);
+    }
+
+    /* curl's verbose output usually names the exact verify failure even when
+     * the error buffer is empty. Copy the relevant lines from the tail. */
+    if (trace_file) {
+        FILE *tf = fopen(nh_path(trace_file), "rb");
+        if (tf) {
+            char buf[6001];
+            fseek(tf, 0, SEEK_END);
+            long end = ftell(tf), start = end > 6000 ? end - 6000 : 0;
+            fseek(tf, start, SEEK_SET);
+            size_t got = fread(buf, 1, 6000, tf);
+            fclose(tf);
+            buf[got] = 0;
+            FILE *lf = fopen(nh_path("errors.log"), "ab");
+            if (lf) {
+                fputs("-- relevant curl trace lines --\n", lf);
+                for (char *line = strtok(buf, "\n"); line; line = strtok(NULL, "\n")) {
+                    if (strstr(line, "erify") || strstr(line, "ertificate") || strstr(line, "SSL") ||
+                        strstr(line, "TLS") || strstr(line, "mbed") || strstr(line, "issuer"))
+                        fprintf(lf, "  %s\n", line);
+                }
+                fclose(lf);
+            }
+        }
+    }
+
+    /* Once per session: look at what the server actually presents, with
+     * verification OFF, body discarded. Used only to log the chain; the
+     * result is never trusted or used. */
+    static int probed;
+    if (!probed && url) {
+        probed = 1;
+        HttpInfo pi;
+        http_tls_probe(url, 0, &pi);
+        fp = fopen(nh_path("errors.log"), "ab");
+        if (fp) {
+            fprintf(fp, "-- presented leaf cert (unverified probe, curl=%d) --\nSubject: %s\nIssuer: %s\nStart: %s\nExpire: %s\n",
+                    (int)pi.curl_code, pi.cert_subject[0] ? pi.cert_subject : "(n/a)",
+                    pi.cert_issuer[0] ? pi.cert_issuer : "(n/a)",
+                    pi.cert_start[0] ? pi.cert_start : "(n/a)",
+                    pi.cert_expire[0] ? pi.cert_expire : "(n/a)");
+            fclose(fp);
+        }
+    }
 }
 
 int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes,
@@ -159,7 +278,7 @@ int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes,
     memset(errbuf, 0, sizeof(errbuf));
 
     /* Keep a curl trace on the Memory Stick. It is invaluable on real PSP hardware. */
-    FILE *trace = fopen(CACHE_DIR "/curl-trace.log", "ab");
+    FILE *trace = fopen(nh_path("cache/curl-trace.log"), "ab");
 
     curl_easy_reset(g_curl);
     struct curl_slist *psp_resolve = add_psp_resolve(url);
@@ -189,7 +308,7 @@ int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes,
     /* PSP has no /etc/ssl/certs. Explicitly clear curl's build-time CA directory,
        then point mbedTLS at the bundle written to the Memory Stick. */
     curl_easy_setopt(g_curl, CURLOPT_CAPATH, NULL);
-    curl_easy_setopt(g_curl, CURLOPT_CAINFO, "ms0:/PSP/GAME/NHPSP/cacert.pem");
+    curl_easy_setopt(g_curl, CURLOPT_CAINFO, nh_path("cacert.pem"));
 
     if (trace) {
         curl_easy_setopt(g_curl, CURLOPT_VERBOSE, 1L);
@@ -222,8 +341,13 @@ int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes,
 
     if (rc != CURLE_OK) {
         const char *e = errbuf[0] ? errbuf : curl_easy_strerror(rc);
-        set_error(e);
+        char tls_sum[200];
         log_http_error(url, rc, code, os_errno, e, primary);
+        if (is_tls_error(rc)) {
+            tls_report(g_curl, url, rc, errbuf, "cache/curl-trace.log", tls_sum, sizeof(tls_sum));
+            e = tls_sum;
+        }
+        set_error(e);
         remove(path);
         return 0;
     }
@@ -273,7 +397,7 @@ int http_tls_probe(const char *url, int verify, HttpInfo *info) {
     if (!g_curl) { set_error("HTTP is not initialized"); return 0; }
     char errbuf[CURL_ERROR_SIZE];
     memset(errbuf, 0, sizeof(errbuf));
-    FILE *trace = fopen(CACHE_DIR "/tls-probe.log", "ab");
+    FILE *trace = fopen(nh_path("cache/tls-probe.log"), "ab");
 
     curl_easy_reset(g_curl);
     struct curl_slist *psp_resolve = add_psp_resolve(url);
@@ -292,7 +416,7 @@ int http_tls_probe(const char *url, int verify, HttpInfo *info) {
     curl_easy_setopt(g_curl, CURLOPT_SSL_VERIFYHOST, verify ? 2L : 0L);
     curl_easy_setopt(g_curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
     curl_easy_setopt(g_curl, CURLOPT_CAPATH, NULL);
-    curl_easy_setopt(g_curl, CURLOPT_CAINFO, "ms0:/PSP/GAME/NHPSP/cacert.pem");
+    curl_easy_setopt(g_curl, CURLOPT_CAINFO, nh_path("cacert.pem"));
     curl_easy_setopt(g_curl, CURLOPT_CERTINFO, 1L);
     curl_easy_setopt(g_curl, CURLOPT_WRITEFUNCTION, discard_body);
     curl_easy_setopt(g_curl, CURLOPT_ERRORBUFFER, errbuf);
@@ -363,9 +487,17 @@ int http_get_to_memory(const char *url, unsigned char **data, size_t *len, size_
     curl_easy_setopt(g_curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(g_curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
     curl_easy_setopt(g_curl, CURLOPT_CAPATH, NULL);
-    curl_easy_setopt(g_curl, CURLOPT_CAINFO, "ms0:/PSP/GAME/NHPSP/cacert.pem");
+    curl_easy_setopt(g_curl, CURLOPT_CAINFO, nh_path("cacert.pem"));
+    /* Verbose trace of the most recent request only (overwritten each time),
+     * so a failure can be inspected without the log growing forever. */
+    FILE *trace = fopen(nh_path("cache/curl-last.log"), "wb");
+    if (trace) {
+        curl_easy_setopt(g_curl, CURLOPT_VERBOSE, 1L);
+        curl_easy_setopt(g_curl, CURLOPT_STDERR, trace);
+    }
 
     CURLcode rc = curl_easy_perform(g_curl);
+    if (trace) fclose(trace);
     long code = 0, os_errno = 0; char *primary = NULL; char *ctype = NULL; char *effective = NULL; long redirects = 0; double total_seconds=0.0;
     curl_easy_getinfo(g_curl, CURLINFO_TOTAL_TIME, &total_seconds);
     curl_easy_getinfo(g_curl, CURLINFO_CONTENT_TYPE, &ctype);
@@ -379,13 +511,19 @@ int http_get_to_memory(const char *url, unsigned char **data, size_t *len, size_
     if (psp_resolve) curl_slist_free_all(psp_resolve);
     if (status) *status = code;
     {
-        FILE *fp=fopen("ms0:/PSP/GAME/NHPSP/errors.log","ab");
+        FILE *fp=fopen(nh_path("errors.log"),"ab");
         if(fp){fprintf(fp,"TRACE: HTTP url=%s curl=%d http=%ld bytes=%lu ip=%s content-type=%s effective=%s redirects=%ld error=%s\n",
             url?url:"",(int)rc,code,(unsigned long)sink.bytes,primary?primary:"",ctype?ctype:"",effective?effective:"",redirects,errbuf[0]?errbuf:"none");fclose(fp);}
     }
     if (rc != CURLE_OK) {
         const char *e = errbuf[0] ? errbuf : curl_easy_strerror(rc);
-        set_error(e); log_http_error(url, rc, code, os_errno, e, primary);
+        char tls_sum[200];
+        log_http_error(url, rc, code, os_errno, e, primary);
+        if (is_tls_error(rc)) {
+            tls_report(g_curl, url, rc, errbuf, "cache/curl-last.log", tls_sum, sizeof(tls_sum));
+            e = tls_sum;
+        }
+        set_error(e);
         free(sink.data); return 0;
     }
     if (code < 200 || code >= 300) {

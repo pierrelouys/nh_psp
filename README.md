@@ -18,4 +18,14 @@ The reader initially displays the page thumbnail. Press **Square** to request th
 
 ## Build
 
-The GitHub Actions workflow installs PSPDEV dependencies and builds the EBOOT.
+`make` builds `EBOOT.PBP` (needs PSPDEV and `psp-pacman -S libintrafont`). The GitHub Actions workflow does the same and packages the Memory Stick layout.
+
+## Development with PSPLink
+
+`tools/psplink/run.sh` builds the app as a PSPLink PRX, launches it over USB and follows `errors.log` on the PC. See [docs/psplink.md](docs/psplink.md).
+
+## Layout
+
+- `src/`, `third_party/`, `Makefile` - the app.
+- `tools/` - development tooling that is not part of the app (PSPLink workflow, WSL2 USB helpers).
+- `docs/` - notes, test plan and PSPLink guide.

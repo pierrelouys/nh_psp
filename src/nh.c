@@ -5,12 +5,12 @@ extern int json_parse_gallery_list(const char *, Gallery *, int);
 extern int json_parse_gallery(const char *, GalleryInfo *);
 static void seterr(const char *s){snprintf(g_err,sizeof(g_err),"%s",s?s:"unknown error");}
 static void append_context(const char *kind,int gallery,int page,const char *url){
-    FILE *fp=fopen("ms0:/PSP/GAME/NHPSP/errors.log","ab"); if(!fp)return;
+    FILE *fp=fopen(nh_path("errors.log"),"ab"); if(!fp)return;
     fprintf(fp,"CONTEXT: %s gallery=%d page=%d url=%s\n",kind?kind:"",gallery,page,url?url:""); fclose(fp);
 }
 
 void nh_log_page_step(const GalleryInfo *info, int page, const char *stage, const char *detail) {
-    FILE *fp=fopen("ms0:/PSP/GAME/NHPSP/errors.log","ab"); if(!fp)return;
+    FILE *fp=fopen(nh_path("errors.log"),"ab"); if(!fp)return;
     const char *ext=(info && page>=0 && page<info->num_pages) ? info->page_exts[page] : "";
     fprintf(fp,"TRACE: gallery=%d page=%d ext=%s stage=%s detail=%s\n",
             info?info->media_id:0,page+1,ext?ext:"",stage?stage:"",detail?detail:"");
@@ -25,7 +25,7 @@ void nh_free_galleries(Gallery *g,int count){
 }
 
 static void append_page_log(const GalleryInfo *info, int page, const char *stage, const char *detail) {
-    FILE *fp=fopen("ms0:/PSP/GAME/NHPSP/errors.log","ab");
+    FILE *fp=fopen(nh_path("errors.log"),"ab");
     if(!fp)return;
     const char *ext=(info && page>=0 && page<info->num_pages) ? info->page_exts[page] : "";
     char url[256]; url[0]=0;

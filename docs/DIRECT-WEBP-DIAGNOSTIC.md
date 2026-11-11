@@ -8,8 +8,8 @@ The diagnostic performs exactly one fetch of that URL, logs the curl/HTTP result
 
 Logs are written to:
 
-- `ms0:/PSP/GAME/NHPSP/errors.log`
-- `ms0:/PSP/GAME/NHPSP/cache/curl-trace.log`
+- `errors.log` (in the app folder)
+- `cache/curl-trace.log` (in the app folder)
 
 After pressing Triangle on the diagnostic screen, the normal app continues normally. Nothing from the normal gallery/navigation features has been removed.
 

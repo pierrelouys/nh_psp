@@ -70,6 +70,35 @@ int ui_main_menu(void){
     }
 }
 
+int ui_pick_list(const char *title,const char *hint,const char *const *labels,int count){
+    enum{ROW_H=28,TOP=40,VISIBLE=7};
+    int sel=0,first=0;
+    ui_wait_buttons_released();
+    for(;;){
+        if(sel<first)first=sel;
+        if(sel>=first+VISIBLE)first=sel-VISIBLE+1;
+        ui_clear(0xFF0D0E12);
+        font_draw(12,10,2,title,0xFFFFFFFF);
+        for(int i=0;i<VISIBLE&&first+i<count;i++){
+            int idx=first+i,y=TOP+i*ROW_H;
+            ui_fill_rect(12,y,456,ROW_H-4,idx==sel?0xFF4682D2:0xFF24262C);
+            char b[96];fit_ellipsis(b,sizeof(b),labels[idx],432,1);
+            font_draw(22,y+7,1,b,0xFFFFFFFF);
+        }
+        if(first>0)font_draw(460,TOP-12,1,"^",0xFFBBBBBB);
+        if(first+VISIBLE<count)font_draw(460,TOP+VISIBLE*ROW_H-6,1,"v",0xFFBBBBBB);
+        ui_fill_rect(0,250,480,22,0xFF17191E);
+        font_draw(12,252,1,hint?hint:"X Select   Up/Down Move   TRI Cancel",0xFF999999);
+        ui_present();
+        int p=ui_poll();
+        if(!p)continue;
+        if(p&PSP_CTRL_TRIANGLE)return -1;
+        if(p&PSP_CTRL_UP){if(--sel<0)sel=count-1;}
+        else if(p&PSP_CTRL_DOWN){if(++sel>=count)sel=0;}
+        else if(p&PSP_CTRL_CROSS)return sel;
+    }
+}
+
 static int keypad_digit(int k){static const int d[12]={1,2,3,4,5,6,7,8,9,-1,0,-1};return d[k];}
 int ui_gallery_number(int initial){char num[12];snprintf(num,sizeof(num),"%d",initial>0?initial:0);int len=initial>0?(int)strlen(num):0,sel=0;ui_wait_buttons_released();for(;;){ui_clear(0xFF101217);font_draw(12,10,2,"OPEN GALLERY",0xFFFFFFFF);font_draw(14,38,1,"Gallery number",0xFFBBBBBB);ui_fill_rect(12,54,456,30,0xFF24262C);font_draw_box(20,64,430,2,num[0]?num:"_",0xFFFFFFFF,0);for(int k=0;k<12;k++){int col=k%3,row=k/3,x=112+col*86,y=96+row*36;if(k==sel)ui_fill_rect(x-4,y-3,70,30,0xFF4682D2);char b[4];int d=keypad_digit(k);if(d<0)snprintf(b,sizeof(b),k==9?"<":"OK");else snprintf(b,sizeof(b),"%d",d);font_draw(x+26-(int)strlen(b)*4,y+6,1,b,0xFFFFFFFF);}ui_fill_rect(0,250,480,22,0xFF17191E);font_draw(12,252,1,"X Open   ○ Del   △ Cancel",0xFF999999);ui_present();int p=ui_poll();if(!p)continue;if(p&PSP_CTRL_TRIANGLE)return -1;if(p&PSP_CTRL_UP){sel-=3;if(sel<0)sel+=12;}else if(p&PSP_CTRL_DOWN){sel+=3;if(sel>=12)sel-=12;}else if(p&PSP_CTRL_LEFT){sel--;if(sel<0)sel=11;}else if(p&PSP_CTRL_RIGHT){sel++;if(sel>=12)sel=0;}else if(p&PSP_CTRL_CIRCLE){if(len>0)num[--len]=0;}else if(p&PSP_CTRL_CROSS){int d=keypad_digit(sel);if(d<0&&sel==11){if(len>0)return atoi(num);}else if(d>=0&&len<6){if(len==0&&d==0)continue;num[len++]=(char)('0'+d);num[len]=0;}else if(d<0&&sel==9&&len>0)num[--len]=0;}}}
 

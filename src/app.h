@@ -11,6 +11,7 @@
 #include <pspsdk.h>
 #include <sys/select.h>
 #include <psputility.h>
+#include <psputility_netparam.h>
 #include <pspiofilemgr.h>
 #include <curl/curl.h>
 
@@ -26,7 +27,6 @@
 #define MAX_GALLERIES 4
 #define TITLE_MAX 160
 #define PATH_MAX_NH 128
-#define CACHE_DIR "ms0:/PSP/GAME/NHPSP/cache"
 
 typedef struct {
     int id;
@@ -48,6 +48,11 @@ typedef struct {
     char cover_ext[5];
 } GalleryInfo;
 
+/* paths.c: data directory is the folder the app was launched from (from argv[0]). */
+void nh_paths_init(const char *argv0);
+const char *nh_path(const char *rel);   /* "errors.log" -> full path; 4-slot ring buffer */
+void nh_make_dirs(void);
+
 int ui_init(void);
 void ui_shutdown(void);
 void ui_message(const char *title, const char *message);
@@ -55,6 +60,8 @@ int ui_error_choice(const char *message);
 int ui_main_menu(void);
 void ui_home(const Gallery *g, int count, int selected, int page, const char *title);
 int ui_gallery_number(int initial);
+/* Scrollable list; returns the chosen index, or -1 on Triangle. */
+int ui_pick_list(const char *title, const char *hint, const char *const *labels, int count);
 void ui_wait_buttons_released(void);
 int ui_poll(void);
 void ui_read_input(uint32_t *pressed, uint32_t *held, int *analog_x, int *analog_y);
@@ -110,6 +117,17 @@ int nh_download_page_memory(const GalleryInfo *info, int page, unsigned char **d
 int nh_download_page_thumb_memory(const GalleryInfo *info, int page, unsigned char **data, size_t *len);
 int nh_download_cover_memory(const GalleryInfo *info, unsigned char **data, size_t *len);
 void nh_free_galleries(Gallery *g, int count);
+
+/* net.c */
+#define NET_MAX_PROFILES 100
+#define NET_NAME_MAX 64
+typedef struct { int id; char name[NET_NAME_MAX]; } NetProfile;
+int net_start(void);                                   /* load modules + init stack */
+int net_list_profiles(NetProfile *out, int max);       /* saved connections, 1-based ids */
+int net_connect_profile(int id);                       /* 1 on success */
+void net_stop(void);
+const char *net_last_error(void);
+extern volatile int g_running;                         /* main.c: cleared by the HOME exit callback */
 
 int reader_run(const Gallery *g);
 int diagnostics_run(void);

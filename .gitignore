@@ -1,0 +1,13 @@
+# build output (both modes build in-tree)
+*.o
+*.elf
+*.prx
+EBOOT.PBP
+PARAM.SFO
+
+# fetched, not stored: the Makefile / CI pull this in
+third_party/tiny_webp.h
+third_party/tiny-webp-src/
+
+# PSPLink runs: staged PRX/ELF plus logs, cache and cacert.pem pulled over host0:
+dist/

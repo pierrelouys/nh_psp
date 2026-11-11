@@ -105,7 +105,7 @@ static int test_nh_tls_cert(void) {
     show_cert_probe("IMAGE CDN", "https://i.nhentai.net/", 1, &cv, cvok);
     show_cert_probe("IMAGE CDN", "https://i.nhentai.net/", 0, &cb, cbok);
 
-    FILE *fp = fopen(CACHE_DIR "/tls-probe-summary.txt", "wb");
+    FILE *fp = fopen(nh_path("cache/tls-probe-summary.txt"), "wb");
     if (fp) {
         fprintf(fp, "NHENTAI VERIFY ON\nIP=%s\nSUBJECT=%s\nISSUER=%s\nSTART=%s\nEXPIRES=%s\nVERIFY=%s\nCURL=%d HTTP=%ld ERROR=%s\n\n",
                 v.primary_ip, v.cert_subject, v.cert_issuer, v.cert_start, v.cert_expire, v.cert_verify, (int)v.curl_code, v.http_status, v.error);
@@ -117,7 +117,7 @@ static int test_nh_tls_cert(void) {
                 cb.primary_ip, cb.cert_subject, cb.cert_issuer, cb.cert_start, cb.cert_expire, cb.cert_verify, (int)cb.curl_code, cb.http_status, cb.error);
         fclose(fp);
     }
-    ui_message("nH TLS CERT", "DONE.\n\nRead: ms0:/PSP/GAME/NHPSP/tls-probe-summary.txt\n\nIf VERIFY OFF reaches HTTP and VERIFY ON gives BADCERT_EXPIRED, we have isolated certificate validation as the blocker.\n\nTriangle = back");
+    ui_message("nH TLS CERT", "DONE.\n\nRead: cache/tls-probe-summary.txt in the app folder\n\nIf VERIFY OFF reaches HTTP and VERIFY ON gives BADCERT_EXPIRED, we have isolated certificate validation as the blocker.\n\nTriangle = back");
     ui_wait_exit();
     return vok && bok && cvok && cbok;
 }
@@ -163,7 +163,7 @@ static int test_nh_page6(void) {
     }
     const char *ext = info.page_exts[5];
     char path[128];
-    snprintf(path, sizeof(path), CACHE_DIR "/page_6.%s", ext);
+    snprintf(path, sizeof(path), "%s/page_6.%s", nh_path("cache"), ext);
     return show_file("NH 336479 PAGE 6", path);
 }
 
@@ -200,11 +200,11 @@ static int test_direct_image(void) {
 
     char path[128];
     const char *ext = info.page_exts[0];
-    snprintf(path, sizeof(path), CACHE_DIR "/page_0.%s", ext);
+    snprintf(path, sizeof(path), "%s/page_0.%s", nh_path("cache"), ext);
     ui_message("DIRECT IMAGE", "DOWNLOADING PAGE 1...\n\nUses the media_id and page type returned by the API.\nTLS verification remains ON.");
     if (!nh_download_page(&info, 0, 0)) {
         char msg[700];
-        snprintf(msg, sizeof(msg), "FAILED\n\nGALLERY ID: 336479\nMEDIA ID: %d\nPAGE TYPE: %s\n\n%s\n\nTRACE: ms0:/PSP/GAME/NHPSP/cache/curl-trace.log\n\nTriangle = back",
+        snprintf(msg, sizeof(msg), "FAILED\n\nGALLERY ID: 336479\nMEDIA ID: %d\nPAGE TYPE: %s\n\n%s\n\nTRACE: cache/curl-trace.log in the app folder\n\nTriangle = back",
                  info.media_id, info.page_exts[0][0] ? info.page_exts[0] : "?", nh_last_error());
         ui_message("DIRECT IMAGE", msg);
         ui_wait_exit();
@@ -215,13 +215,13 @@ static int test_direct_image(void) {
 
 static int run_all(void) {
     int pass = 0, total = 0;
-    if (test_url("HTTP example.org", "http://example.org/", CACHE_DIR "/test_http.txt")) pass++;
+    if (test_url("HTTP example.org", "http://example.org/", nh_path("cache/test_http.txt"))) pass++;
     total++;
-    if (test_url("HTTPS example.org", "https://example.org/", CACHE_DIR "/test_https.txt")) pass++;
+    if (test_url("HTTPS example.org", "https://example.org/", nh_path("cache/test_https.txt"))) pass++;
     total++;
-    if (test_url("HTTPS JPEG", "https://httpbin.org/image/jpeg", CACHE_DIR "/test.jpg")) {
+    if (test_url("HTTPS JPEG", "https://httpbin.org/image/jpeg", nh_path("cache/test.jpg"))) {
         pass++;
-        show_file("HTTPS JPEG", CACHE_DIR "/test.jpg");
+        show_file("HTTPS JPEG", nh_path("cache/test.jpg"));
     }
     total++;
     if (test_nh_gallery()) pass++;
@@ -231,7 +231,7 @@ static int run_all(void) {
     if (test_latest()) pass++;
     total++;
     char msg[220];
-    snprintf(msg, sizeof(msg), "TESTS COMPLETE\n\n%d / %d passed.\n\nCheck ms0:/PSP/GAME/NHPSP/curl-trace.log for the full curl trace.\n\nTriangle = back", pass, total);
+    snprintf(msg, sizeof(msg), "TESTS COMPLETE\n\n%d / %d passed.\n\nCheck cache/curl-trace.log in the app folder for the full curl trace.\n\nTriangle = back", pass, total);
     ui_message("DIAGNOSTICS", msg);
     ui_wait_exit();
     return pass == total;
@@ -260,11 +260,11 @@ int diagnostics_run(void) {
         else if (b & PSP_CTRL_DOWN) { if (selected < count-1) selected++; }
         else if (b & PSP_CTRL_CROSS) {
             switch (selected) {
-                case 0: test_url("HTTP example.org", "http://example.org/", CACHE_DIR "/test_http.txt"); break;
-                case 1: test_url("HTTPS example.org", "https://example.org/", CACHE_DIR "/test_https.txt"); break;
+                case 0: test_url("HTTP example.org", "http://example.org/", nh_path("cache/test_http.txt")); break;
+                case 1: test_url("HTTPS example.org", "https://example.org/", nh_path("cache/test_https.txt")); break;
                 case 2:
-                    if (test_url("HTTPS JPEG", "https://httpbin.org/image/jpeg", CACHE_DIR "/test.jpg"))
-                        show_file("HTTPS JPEG", CACHE_DIR "/test.jpg");
+                    if (test_url("HTTPS JPEG", "https://httpbin.org/image/jpeg", nh_path("cache/test.jpg")))
+                        show_file("HTTPS JPEG", nh_path("cache/test.jpg"));
                     break;
                 case 3: test_nh_gallery(); break;
                 case 4: test_nh_page6(); break;
