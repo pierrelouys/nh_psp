@@ -41,7 +41,10 @@ jobs:
           rm -rf artifact
           mkdir -p artifact/PSP/GAME/NHPSP
           cp EBOOT.PBP artifact/PSP/GAME/NHPSP/EBOOT.PBP
-          cp README.md TEST_PLAN.md artifact/
+          cp README.md docs/TEST_PLAN.md artifact/
+
+      - name: Build PSPLink PRX (compile check)
+        run: make PSPLINK=1 -j2 && test -s nhpsp-psplink.prx
 
       - name: Upload EBOOT
         uses: actions/upload-artifact@v4

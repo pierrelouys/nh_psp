@@ -3,6 +3,7 @@
 static char g_err[256];
 extern int json_parse_gallery_list(const char *, Gallery *, int);
 extern int json_parse_gallery(const char *, GalleryInfo *);
+extern int json_parse_search_meta(const char *, int *, int *, int *);
 static void seterr(const char *s){snprintf(g_err,sizeof(g_err),"%s",s?s:"unknown error");}
 static void append_context(const char *kind,int gallery,int page,const char *url){
     FILE *fp=fopen(nh_path("errors.log"),"ab"); if(!fp)return;
@@ -60,20 +61,9 @@ static int load_thumb_exact(Gallery *g){
 }
 
 
-static int nh_fetch_list(const char *url, const char *label, Gallery *out, int max){
-    if(!out||max<=0)return 0;
-    memset(out,0,(size_t)max*sizeof(*out));
-    unsigned char*json=NULL;size_t json_len=0;long status=0;
-    if(!http_get_to_memory(url,&json,&json_len,1024*1024,&status)){
-        snprintf(g_err,sizeof(g_err),"%s request failed: %.220s",label?label:"Gallery list",nh_last_error());
-        return 0;
-    }
-    char*tmp=(char*)malloc(json_len+1);
-    if(!tmp){free(json);seterr("Not enough RAM for gallery list response.");return 0;}
-    memcpy(tmp,json,json_len);tmp[json_len]=0;free(json);
-    int count=json_parse_gallery_list(tmp,out,max);free(tmp);
-    if(count<=0){seterr("Gallery list response did not contain galleries.");return 0;}
+void nh_load_thumbs(Gallery *out,int count){
     for(int i=0;i<count;i++){
+        char act[48];snprintf(act,sizeof(act),"Thumbnail %d/%d",i+1,count);http_set_activity(act);
         int ok=load_thumb_exact(&out[i]);
         if(!ok){
             char msg[256];
@@ -83,7 +73,34 @@ static int nh_fetch_list(const char *url, const char *label, Gallery *out, int m
             out[i].thumb_pixels=NULL;out[i].thumb_w=out[i].thumb_h=0;
         }
     }
+}
+
+/* Returns count, 0 if the response held no galleries, -1 if the request failed. */
+static int nh_fetch_list_ex(const char *url,const char *label,Gallery *out,int max,int thumbs,int *np,int *pp,int *tot){
+    if(!out||max<=0)return 0;
+    memset(out,0,(size_t)max*sizeof(*out));
+    char act[64];snprintf(act,sizeof(act),"Fetching %s",label?label:"list");http_set_activity(act);
+    unsigned char*json=NULL;size_t json_len=0;long status=0;
+    if(!http_get_to_memory(url,&json,&json_len,1024*1024,&status)){
+        snprintf(g_err,sizeof(g_err),"%s request failed: %.220s",label?label:"Gallery list",nh_last_error());
+        return -1;
+    }
+    char*tmp=(char*)malloc(json_len+1);
+    if(!tmp){free(json);seterr("Not enough RAM for gallery list response.");return -1;}
+    memcpy(tmp,json,json_len);tmp[json_len]=0;free(json);
+    int count=json_parse_gallery_list(tmp,out,max);
+    if(np||pp||tot){
+        int a=0,b=0,c=0;json_parse_search_meta(tmp,&a,&b,&c);
+        if(np)*np=a;if(pp)*pp=b;if(tot)*tot=c;
+    }
+    free(tmp);
+    if(count<=0){seterr("Gallery list response did not contain galleries.");return 0;}
+    if(thumbs)nh_load_thumbs(out,count);
     return count;
+}
+
+static int nh_fetch_list(const char *url,const char *label,Gallery *out,int max){
+    return nh_fetch_list_ex(url,label,out,max,1,NULL,NULL,NULL);
 }
 
 int nh_fetch_latest(int page,Gallery*out,int max){
@@ -98,10 +115,25 @@ int nh_fetch_popular(int page,Gallery*out,int max){
     return nh_fetch_list(url,"Popular galleries",out,max);
 }
 
+int nh_fetch_search(const char*query,int page,Gallery*out,int max,int*np,int*pp,int*tot){
+    char enc[256];size_t w=0;
+    for(const unsigned char*c=(const unsigned char*)(query?query:"");*c&&w+4<sizeof(enc);c++){
+        if(isalnum(*c)||*c=='-'||*c=='_'||*c=='.'||*c=='~')enc[w++]=(char)*c;
+        else if(*c==' ')enc[w++]='+';
+        else w+=(size_t)snprintf(enc+w,sizeof(enc)-w,"%%%02X",*c);
+    }
+    enc[w]=0;
+    char url[400];
+    /* The search endpoint has a fixed page size and takes no per_page. */
+    snprintf(url,sizeof(url),"https://nhentai.net/api/v2/search?query=%s&sort=date&page=%d",enc,page);
+    return nh_fetch_list_ex(url,"search results",out,max,0,np,pp,tot);
+}
+
 int nh_fetch_gallery(int id,GalleryInfo*info){
     if(!info)return 0;
     memset(info,0,sizeof(*info));
     char url[192];snprintf(url,sizeof(url),"https://nhentai.net/api/v2/galleries/%d",id);
+    {char act[48];snprintf(act,sizeof(act),"Gallery %d info",id);http_set_activity(act);}
     unsigned char*json=NULL;size_t len=0;long status=0;
     if(!http_get_to_memory(url,&json,&len,2*1024*1024,&status)){
         snprintf(g_err,sizeof(g_err),"Gallery API failed: %.230s",nh_last_error());return 0;
@@ -118,6 +150,7 @@ static int get_page_url(const GalleryInfo*info,int page,const char*ext,unsigned 
     char url[256];long status=0;
     if(!info||page<0||page>=info->num_pages||!ext||!*ext){seterr("invalid page URL arguments");return 0;}
     snprintf(url,sizeof(url),"https://i.nhentai.net/galleries/%d/%d.%s",info->media_id,page+1,ext);
+    {char act[64];snprintf(act,sizeof(act),"Page %d/%d (full size)",page+1,info->num_pages);http_set_activity(act);}
     { char d[320]; snprintf(d,sizeof(d),"url=%s",url); nh_log_page_step(info,page,"full-http-start",d); }
     int ok=http_get_to_memory(url,data,len,14*1024*1024,&status);
     if(ok){ char d[320]; snprintf(d,sizeof(d),"http=%ld bytes=%lu type=%s",status,(unsigned long)(len?*len:0),image_detect_type(data?*data:NULL,len?*len:0)); nh_log_page_step(info,page,"full-http-success",d); }
@@ -132,6 +165,7 @@ int nh_download_page_thumb_memory(const GalleryInfo *info,int page,unsigned char
     const char *ext=info->page_exts[page];
     if(!ext[0]){seterr("Gallery metadata has no image extension for this page.");nh_log_page_step(info,page,"thumbnail-metadata-failure","pages[].path has no usable extension");return 0;}
     char url[256];long status=0;snprintf(url,sizeof(url),"https://t.nhentai.net/galleries/%d/%dt.%s",info->media_id,page+1,ext);
+    {char act[64];snprintf(act,sizeof(act),"Page %d/%d (preview)",page+1,info->num_pages);http_set_activity(act);}
     {char d[320];snprintf(d,sizeof(d),"url=%s",url);nh_log_page_step(info,page,"thumbnail-http-start",d);}
     if(http_get_to_memory(url,data,len,1024*1024,&status)){char d[320];snprintf(d,sizeof(d),"http=%ld bytes=%lu type=%s",status,(unsigned long)(len?*len:0),image_detect_type(data?*data:NULL,len?*len:0));nh_log_page_step(info,page,"thumbnail-http-success",d);return 1;}
     {char d[320];snprintf(d,sizeof(d),"http=%ld error=%s",status,nh_last_error());nh_log_page_step(info,page,"thumbnail-http-failure",d);}
@@ -162,6 +196,7 @@ int nh_download_cover_memory(const GalleryInfo *info,unsigned char **data,size_t
     }
     char url[256];long status=0;
     snprintf(url,sizeof(url),"https://t.nhentai.net/galleries/%d/cover.%s",info->media_id,ext);
+    http_set_activity("Cover image");
     if(http_get_to_memory(url,data,len,1024*1024,&status)) return 1;
     append_context("cover",info->media_id,0,url);
     return 0;

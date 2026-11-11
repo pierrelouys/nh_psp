@@ -55,7 +55,7 @@ static int load_decoded_page_thumb(const GalleryInfo *info,int page,uint32_t **p
     if(!nh_download_page_thumb_memory(info,page,&data,&len)){nh_log_page_step(info,page,"thumbnail-open-failure","HTTP/download stage failed");return 0;}
     snprintf(d,sizeof(d),"bytes=%lu signature=%s",(unsigned long)len,image_detect_type(data,len));
     nh_log_page_step(info,page,"thumbnail-buffer","downloaded bytes inspected");
-    nh_log_page_step(info,page,"thumbnail-decode-start","calling image_load_memory");
+    nh_log_page_step(info,page,"thumbnail-decode-start","calling image_load_memory");ui_loading_note("Decoding preview image");
     int ok=image_load_memory(data,len,pix,w,h,0,0);
     if(ok){snprintf(d,sizeof(d),"decoder=success width=%d height=%d",*w,*h);nh_log_page_step(info,page,"thumbnail-decode-success",d);}
     else {snprintf(d,sizeof(d),"decoder=failure reason=%s",image_last_error());nh_log_page_step(info,page,"thumbnail-decode-failure",d);nh_log_page_error(info,page,"thumbnail-decode",image_last_error());}
@@ -71,7 +71,7 @@ static int load_decoded_page_full(const GalleryInfo *info,int page,uint32_t **pi
     if(!nh_download_page_memory(info,page,&data,&len)){nh_log_page_step(info,page,"full-open-failure","HTTP/download stage failed");return 0;}
     snprintf(d,sizeof(d),"bytes=%lu signature=%s",(unsigned long)len,image_detect_type(data,len));
     nh_log_page_step(info,page,"full-buffer","downloaded bytes inspected");
-    nh_log_page_step(info,page,"full-decode-start","calling image_load_memory");
+    nh_log_page_step(info,page,"full-decode-start","calling image_load_memory");ui_loading_note("Decoding full image - can take a few seconds");
     int ok=image_load_memory(data,len,pix,w,h,0,0);
     if(ok){snprintf(d,sizeof(d),"decoder=success width=%d height=%d",*w,*h);nh_log_page_step(info,page,"full-decode-success",d);}
     else {snprintf(d,sizeof(d),"decoder=failure reason=%s",image_last_error());nh_log_page_step(info,page,"full-decode-failure",d);nh_log_page_error(info,page,"full-decode",image_last_error());}
@@ -83,13 +83,14 @@ static void draw_gallery_detail(const GalleryInfo *info,const uint32_t *cover,in
     if(cover){int w=112,h=168;if((long)cw*h>(long)ch*w)h=(int)((long)ch*w/cw);else w=(int)((long)cw*h/ch);ui_draw_bitmap(cover,cw,ch,12+(112-w)/2,24+(168-h)/2,w,h);}else ui_fill_rect(12,24,112,168,0xFF24262C);
     int tx=140,tw=326;int total=font_width(1,info->title);if(total>tw)font_draw_box_wrap(tx,20,tw,1,info->title,0xFFFFFFFF,scroll_offset(info->title,tw,1),28);else font_draw_box(tx,20,tw,1,info->title,0xFFFFFFFF,0);
     char b[64];snprintf(b,sizeof(b),"%d pages",info->num_pages);font_draw(140,48,1,b,0xFFFFFFFF);snprintf(b,sizeof(b),"Gallery %d",info->media_id);font_draw(140,64,1,b,0xFFAAAAAA);
-    font_draw(140,194,1,"X Open",0xFFFFFFFF);font_draw(220,194,1,"□ Jump",0xFFFFFFFF);font_draw(305,194,1,"△ Back",0xFFAAAAAA);
+    font_draw(140,194,1,SYM_CROSS " Open",0xFFFFFFFF);font_draw(220,194,1,SYM_SQUARE " Jump",0xFFFFFFFF);font_draw(305,194,1,SYM_TRIANGLE " Back",0xFFAAAAAA);
     ui_present();
 }
 
 static int gallery_detail_run(int id,GalleryInfo *out_info){
-    GalleryInfo info;if(!nh_fetch_gallery(id,&info)){char msg[320];snprintf(msg,sizeof(msg),"Could not load gallery %d.\n%s\n\nDetails: errors.log",id,nh_last_error());ui_message("Gallery error",msg);ui_wait_exit();return 0;}
+    GalleryInfo info;ui_message("NHPSP","Loading gallery...");if(!nh_fetch_gallery(id,&info)){char msg[320];snprintf(msg,sizeof(msg),"Could not load gallery %d.\n%s\n\nDetails: errors.log",id,nh_last_error());ui_message("Gallery error",msg);ui_wait_exit();return 0;}
     unsigned char *cover_data=NULL;size_t cover_len=0;uint32_t *cover=NULL;int cw=0,ch=0;
+    ui_message("NHPSP","Loading cover...");
     if(nh_download_cover_memory(&info,&cover_data,&cover_len)){image_load_memory(cover_data,cover_len,&cover,&cw,&ch,260,230);free(cover_data);}
     ui_wait_buttons_released();
     for(;;){

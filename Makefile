@@ -9,7 +9,7 @@ TARGET = nhpsp
 OBJS = src/main.o src/http.o src/nh.o src/json.o src/ui.o src/font.o src/reader.o src/image.o src/ca_bundle.o src/webp_impl.o src/paths.o src/net.o src/timefix.o
 
 INCDIR = src
-CFLAGS = -O2 -G0 -Wall -Wextra -std=c99 -fno-strict-aliasing
+CFLAGS = -O2 -G0 -Wall -Wextra -std=c99 -fno-strict-aliasing -MMD -MP
 LIBS = -lintrafont -lpspgu -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -ljpeg -lpng -lgif -lz -lm -lpsprtc
 
 ifeq ($(PSPLINK),1)
@@ -22,7 +22,7 @@ PSP_EBOOT_ICON = NULL
 PSP_EBOOT_PIC1 = NULL
 PSP_EBOOT_SND0 = NULL
 endif
-EXTRA_CLEAN = nhpsp-psplink.elf nhpsp-psplink.prx
+EXTRA_CLEAN = nhpsp-psplink.elf nhpsp-psplink.prx $(OBJS:.o=.d)
 
 # libc time() is broken here (see src/timefix.c); route every caller to the RTC.
 LDFLAGS += -Wl,--wrap=time
@@ -39,3 +39,6 @@ third_party/tiny_webp.h:
 	curl -fsSL $(TINY_WEBP_URL) -o $@.tmp
 	mv $@.tmp $@
 src/image.o src/webp_impl.o: third_party/tiny_webp.h
+
+# Rebuild objects when app.h (or any header) changes.
+-include $(OBJS:.o=.d)

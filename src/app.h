@@ -21,6 +21,14 @@
 #include <stdint.h>
 #include <ctype.h>
 
+/* PSP button glyphs. font.c routes these code points to the PSP's own font
+ * (jpn0.pgf), which has the real button shapes. Octal escapes on purpose: they
+ * stop after 3 digits, so the next letter can never be swallowed. */
+#define SYM_CROSS    "\303\227"          /* U+00D7 */
+#define SYM_CIRCLE   "\342\227\213"      /* U+25CB */
+#define SYM_SQUARE   "\342\226\241"      /* U+25A1 */
+#define SYM_TRIANGLE "\342\226\263"      /* U+25B3 */
+
 #define SCREEN_W 480
 #define SCREEN_H 272
 #define FB_W 512
@@ -56,10 +64,20 @@ void nh_make_dirs(void);
 int ui_init(void);
 void ui_shutdown(void);
 void ui_message(const char *title, const char *message);
+/* Live loading info. bytes/total/kbps/secs < 0 mean "unknown". */
+typedef struct { const char *activity; long bytes, total; int kbps; long secs; } LoadInfo;
+/* Redraws the last ui_message screen with live info: a panel (progress bar,
+ * speed, size, time, Wi-Fi signal) when the screen has room, otherwise a
+ * scrolling status bar. No-op unless a ui_message screen is showing. */
+void ui_loading_tick(const LoadInfo *li);
+void ui_loading_note(const char *text);   /* activity text only (e.g. while decoding) */
+void http_set_activity(const char *what);   /* shown in the bar while a transfer runs */
 int ui_error_choice(const char *message);
 int ui_main_menu(void);
 void ui_home(const Gallery *g, int count, int selected, int page, const char *title);
 int ui_gallery_number(int initial);
+/* On-screen keyboard. buf holds the initial text and receives the result. Returns 1 on OK, 0 on cancel. */
+int ui_text_input(const char *title, char *buf, size_t cap);
 /* Scrollable list; returns the chosen index, or -1 on Triangle. */
 int ui_pick_list(const char *title, const char *hint, const char *const *labels, int count);
 void ui_wait_buttons_released(void);
@@ -111,6 +129,12 @@ void nh_log_page_step(const GalleryInfo *info, int page, const char *stage, cons
 
 int nh_fetch_latest(int page, Gallery *out, int max);
 int nh_fetch_popular(int page, Gallery *out, int max);
+#define NH_SEARCH_MAX 32   /* >= results per API page (currently 25) */
+/* One API page of search results, metadata only (no thumbnails). Search pages
+ * are fixed-size; num_pages/per_page/total come from the response. Returns the
+ * count, 0 if empty, -1 on request failure. */
+int nh_fetch_search(const char *query, int page, Gallery *out, int max, int *num_pages, int *per_page, int *total);
+void nh_load_thumbs(Gallery *g, int count);
 int nh_fetch_gallery(int id, GalleryInfo *info);
 int nh_download_thumb(const Gallery *g, int slot);
 int nh_download_page_memory(const GalleryInfo *info, int page, unsigned char **data, size_t *len);
@@ -126,6 +150,7 @@ int net_start(void);                                   /* load modules + init st
 int net_list_profiles(NetProfile *out, int max);       /* saved connections, 1-based ids */
 int net_connect_profile(int id);                       /* 1 on success */
 void net_stop(void);
+int net_signal_percent(void);                          /* 0-100, or -1 if unknown; cached ~1 s */
 const char *net_last_error(void);
 extern volatile int g_running;                         /* main.c: cleared by the HOME exit callback */
 

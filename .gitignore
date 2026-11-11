@@ -11,3 +11,5 @@ third_party/tiny-webp-src/
 
 # PSPLink runs: staged PRX/ELF plus logs, cache and cacert.pem pulled over host0:
 dist/
+
+*.d

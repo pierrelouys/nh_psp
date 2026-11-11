@@ -391,3 +391,23 @@ int json_parse_gallery(const char *json, GalleryInfo *info) {
     if(info->num_pages<=0) return 0;
     return info->media_id>0;
 }
+
+/* Search responses end with {"num_pages":N,"per_page":25,"total":T} after the
+ * result array. (Each result also has its own num_pages, so only look after
+ * the array's closing bracket.) Returns 1 if num_pages was found. */
+int json_parse_search_meta(const char *json, int *num_pages, int *per_page, int *total) {
+    if (num_pages) *num_pages = 0;
+    if (per_page) *per_page = 0;
+    if (total) *total = 0;
+    const char *end = json + strlen(json);
+    const char *tail = strrchr(json, ']');
+    if (!tail) return 0;
+    int n = 0, pp = 0, t = 0;
+    int ok = json_int_range(tail, end, "num_pages", &n);
+    json_int_range(tail, end, "per_page", &pp);
+    json_int_range(tail, end, "total", &t);
+    if (num_pages) *num_pages = n;
+    if (per_page) *per_page = pp;
+    if (total) *total = t;
+    return ok;
+}

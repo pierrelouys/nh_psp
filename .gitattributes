@@ -1,2 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# These run under WSL/Linux; CRLF from a Windows checkout breaks them.
+*.sh text eol=lf
+Makefile text eol=lf

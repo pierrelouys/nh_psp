@@ -148,6 +148,43 @@ static void log_http_error(const char *url, CURLcode rc, long code, long os_errn
     fclose(fp);
 }
 
+/* ---- Transfer progress -> status bar ---------------------------------------
+ * curl calls this during a transfer (and at least about once a second while
+ * idle). It redraws the loading screen with a scrolling bar showing what is
+ * being fetched, speed, size and elapsed time. Costs a few hundred bytes of
+ * statics and no extra threads. Does nothing unless a ui_message screen is up. */
+static char g_activity[96];
+static unsigned int g_req_start_ms, g_last_tick_ms;
+
+void http_set_activity(const char *what) {
+    snprintf(g_activity, sizeof(g_activity), "%s", what ? what : "");
+}
+
+static int xferinfo_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
+                       curl_off_t ultotal, curl_off_t ulnow) {
+    (void)clientp; (void)ultotal; (void)ulnow;
+    unsigned int now = (unsigned int)(sceKernelGetSystemTimeLow() / 1000u);
+    if (now - g_last_tick_ms < 80u) return 0;     /* ~12 redraws/s at most */
+    g_last_tick_ms = now;
+    unsigned int el_ms = now - g_req_start_ms;
+    LoadInfo li;
+    li.activity = g_activity[0] ? g_activity : "Working";
+    li.bytes = (long)dlnow;
+    li.total = dltotal > 0 ? (long)dltotal : -1;
+    li.kbps = (dlnow > 0 && el_ms > 250u) ? (int)((double)dlnow / 1024.0 / ((double)el_ms / 1000.0)) : -1;
+    li.secs = (long)(el_ms / 1000u);
+    ui_loading_tick(&li);
+    return 0;
+}
+
+static void progress_begin(CURL *c) {
+    g_req_start_ms = (unsigned int)(sceKernelGetSystemTimeLow() / 1000u);
+    g_last_tick_ms = g_req_start_ms - 1000u;      /* draw the first frame at once */
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, xferinfo_cb);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, NULL);
+}
+
 /* ---- TLS failure diagnostics -------------------------------------------
  * curl's own error text is just "SSL peer certificate was not OK" and this
  * libcurl build leaves CURLOPT_ERRORBUFFER empty. These helpers record what
@@ -281,6 +318,7 @@ int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes,
     FILE *trace = fopen(nh_path("cache/curl-trace.log"), "ab");
 
     curl_easy_reset(g_curl);
+    progress_begin(g_curl);
     struct curl_slist *psp_resolve = add_psp_resolve(url);
     if (psp_resolve) curl_easy_setopt(g_curl, CURLOPT_RESOLVE, psp_resolve);
     curl_easy_setopt(g_curl, CURLOPT_URL, url);
@@ -465,6 +503,7 @@ int http_get_to_memory(const char *url, unsigned char **data, size_t *len, size_
     char errbuf[CURL_ERROR_SIZE]; memset(errbuf, 0, sizeof(errbuf));
 
     curl_easy_reset(g_curl);
+    progress_begin(g_curl);
     struct curl_slist *psp_resolve = add_psp_resolve(url);
     if (psp_resolve) curl_easy_setopt(g_curl, CURLOPT_RESOLVE, psp_resolve);
     curl_easy_setopt(g_curl, CURLOPT_URL, url);

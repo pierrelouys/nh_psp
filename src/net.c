@@ -61,3 +61,20 @@ void net_stop(void) {
     sceNetApctlTerm();
     pspSdkInetTerm();
 }
+
+/* Current Wi-Fi signal strength in percent. One cheap syscall, cached for a
+ * second so callers can poll it every frame. */
+int net_signal_percent(void) {
+    static unsigned int last_ms;
+    static int cached = -1, have;
+    unsigned int now = (unsigned int)(sceKernelGetSystemTimeLow() / 1000u);
+    if (have && now - last_ms < 1000u) return cached;
+    union SceNetApctlInfo info;
+    memset(&info, 0, sizeof(info));
+    int r = sceNetApctlGetInfo(PSP_NET_APCTL_INFO_STRENGTH, &info);
+    cached = (r >= 0) ? (int)info.strength : -1;
+    if (cached > 100) cached = 100;
+    last_ms = now;
+    have = 1;
+    return cached;
+}

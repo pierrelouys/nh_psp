@@ -37,14 +37,14 @@ static int connect_wifi(void) {
     ui_message("NHPSP", "Starting network...");
     if (!net_start()) {
         char m[220];
-        snprintf(m, sizeof(m), "Network failed to start.\n\n%s\n\nTriangle = quit", net_last_error());
+        snprintf(m, sizeof(m), "Network failed to start.\n\n%s\n\n" SYM_TRIANGLE " quit", net_last_error());
         ui_message("NETWORK", m);
         return 0;
     }
 
     int n = net_list_profiles(profiles, NET_MAX_PROFILES);
     if (n <= 0) {
-        ui_message("NETWORK", "No saved Wi-Fi connections.\n\nCreate one in Settings > Network Settings >\nInfrastructure Mode, then restart.\n\nTriangle = quit");
+        ui_message("NETWORK", "No saved Wi-Fi connections.\n\nCreate one in Settings > Network Settings >\nInfrastructure Mode, then restart.\n\n" SYM_TRIANGLE " quit");
         return 0;
     }
     for (int i = 0; i < n; ++i) {
@@ -55,7 +55,7 @@ static int connect_wifi(void) {
     int idx = (n == 1) ? 0 : -1;
     for (;;) {
         if (idx < 0) {
-            idx = ui_pick_list("WI-FI NETWORK", "X Connect   Up/Down Move   TRI Quit", label_ptrs, n);
+            idx = ui_pick_list("WI-FI NETWORK", SYM_CROSS " Connect   Up/Down Move   " SYM_TRIANGLE " Quit", label_ptrs, n);
             if (idx < 0) return -1;
         }
         char m[160];
@@ -66,7 +66,7 @@ static int connect_wifi(void) {
 
         char err[300];
         snprintf(err, sizeof(err), "Could not connect to\n%s\n\n%s\n\n%s", profiles[idx].name,
-                 net_last_error(), n == 1 ? "X retry   TRI quit" : "X choose network   TRI quit");
+                 net_last_error(), n == 1 ? SYM_CROSS " retry   " SYM_TRIANGLE " quit" : SYM_CROSS " choose network   " SYM_TRIANGLE " quit");
         if (ui_error_choice(err) == PSP_CTRL_TRIANGLE) return -1;
         if (n > 1) idx = -1;
     }
@@ -81,17 +81,18 @@ static int write_ca_bundle(void) {
     return wrote == nh_ca_bundle_len;
 }
 
-static int run_gallery_browser(const char *title, int popular){
+/* mode: 0 latest, 1 popular */
+static int run_gallery_browser(const char *title, int mode){
     int page=1,selected=0;
     Gallery galleries[MAX_GALLERIES];int count=0;
     memset(galleries,0,sizeof(galleries));
     for(;;){
-        ui_message("NHPSP",popular?"Loading popular galleries...":"Loading latest galleries...");
+        ui_message("NHPSP",mode==1?"Loading popular galleries...":"Loading latest galleries...");
         Gallery next[MAX_GALLERIES];memset(next,0,sizeof(next));
-        int next_count=popular?nh_fetch_popular(page,next,MAX_GALLERIES):nh_fetch_latest(page,next,MAX_GALLERIES);
+        int next_count=mode==1?nh_fetch_popular(page,next,MAX_GALLERIES):nh_fetch_latest(page,next,MAX_GALLERIES);
         if(next_count<=0){
             char err[300];
-            snprintf(err,sizeof(err),"%s failed.\n%s\n\nDetails: %s\n\nX retry   TRI back",title,nh_last_error(),nh_path("errors.log"));
+            snprintf(err,sizeof(err),"%s failed.\n%s\n\nDetails: %s\n\n" SYM_CROSS " retry   " SYM_TRIANGLE " back",title,nh_last_error(),nh_path("errors.log"));
             int a=ui_error_choice(err);
             if(a==PSP_CTRL_TRIANGLE){nh_free_galleries(galleries,count);return 0;}
             continue;
@@ -116,12 +117,89 @@ static int run_gallery_browser(const char *title, int popular){
     }
 }
 
+/* Search results come in fixed-size API pages (25), which we show 4 at a time.
+ * Only the metadata of the current API page is kept; thumbnails are loaded for
+ * the 4 on screen. Navigation is bounded by num_pages from the response. */
+static int run_search_browser(const char *query){
+    static Gallery results[NH_SEARCH_MAX];
+    Gallery shown[MAX_GALLERIES];
+    memset(shown,0,sizeof(shown));
+    int shown_count=0,api_page=1,sub=0,selected=0;
+    int loaded=0,res_count=0,num_pages=0,per_page=0,total=0,max_page=0;
+    char title[160];
+    for(;;){
+        if(loaded!=api_page){
+            loaded=0;
+            ui_message("NHPSP","Searching...");
+            int np=0,pp=0,tot=0;
+            int n=nh_fetch_search(query,api_page,results,NH_SEARCH_MAX,&np,&pp,&tot);
+            if(n<0){
+                char err[300];
+                snprintf(err,sizeof(err),"Search failed.\n%s\n\nDetails: %s\n\n" SYM_CROSS " retry   " SYM_TRIANGLE " back",nh_last_error(),nh_path("errors.log"));
+                if(ui_error_choice(err)==PSP_CTRL_TRIANGLE){nh_free_galleries(shown,shown_count);return 0;}
+                continue;
+            }
+            if(n==0){
+                if(api_page==1){
+                    char m[200];snprintf(m,sizeof(m),"No results for \"%.60s\".\n\n" SYM_TRIANGLE " back",query);
+                    ui_message("SEARCH",m);ui_wait_exit();
+                    nh_free_galleries(shown,shown_count);return 0;
+                }
+                max_page=api_page-1;api_page=max_page;sub=1000;continue;   /* ran past the end */
+            }
+            loaded=api_page;res_count=n;
+            if(np>0)num_pages=np;if(pp>0)per_page=pp;if(tot>0)total=tot;
+        }
+        int spp=((per_page>0?per_page:res_count)+MAX_GALLERIES-1)/MAX_GALLERIES;   /* screens per API page */
+        int subs=(res_count+MAX_GALLERIES-1)/MAX_GALLERIES;
+        if(sub>=subs)sub=subs-1;
+        if(sub<0)sub=0;
+        int has_next=num_pages>0?api_page<num_pages:(max_page==0||api_page<max_page);
+
+        nh_free_galleries(shown,shown_count);
+        memset(shown,0,sizeof(shown));
+        shown_count=res_count-sub*MAX_GALLERIES;
+        if(shown_count>MAX_GALLERIES)shown_count=MAX_GALLERIES;
+        memcpy(shown,&results[sub*MAX_GALLERIES],(size_t)shown_count*sizeof(Gallery));
+        ui_message("NHPSP","Loading thumbnails...");
+        nh_load_thumbs(shown,shown_count);
+        if(selected>=shown_count)selected=shown_count-1;
+        if(selected<0)selected=0;
+        if(total>0)snprintf(title,sizeof(title),"SEARCH: %.80s (%d results)",query,total);
+        else snprintf(title,sizeof(title),"SEARCH: %.100s",query);
+        int disp=(api_page-1)*spp+sub+1;
+
+        for(;;){
+            ui_home(shown,shown_count,selected,disp,title);
+            int a=ui_poll();if(!a)continue;
+            if(a&PSP_CTRL_TRIANGLE){nh_free_galleries(shown,shown_count);return 0;}
+            if(a&PSP_CTRL_LTRIGGER){
+                if(sub>0){sub--;selected=0;break;}
+                if(api_page>1){api_page--;sub=1000;selected=0;break;}
+            }
+            else if(a&PSP_CTRL_RTRIGGER){
+                if(sub+1<subs){sub++;selected=0;break;}
+                if(has_next){api_page++;sub=0;selected=0;break;}
+            }
+            else if(a&PSP_CTRL_LEFT){if((selected&1)==1)selected--;}
+            else if(a&PSP_CTRL_RIGHT){if((selected&1)==0&&selected+1<shown_count)selected++;}
+            else if(a&PSP_CTRL_UP){if(selected>=2)selected-=2;}
+            else if(a&PSP_CTRL_DOWN){if(selected+2<shown_count)selected+=2;}
+            else if(a&PSP_CTRL_CROSS){ui_wait_buttons_released();reader_run(&shown[selected]);}
+        }
+    }
+}
+
 static int normal_app(void) {
+    static char query[96];
     for(;;){
         int choice=ui_main_menu();
         if(choice==0){run_gallery_browser("POPULAR GALLERIES",1);}
         else if(choice==1){run_gallery_browser("LATEST GALLERIES",0);}
         else if(choice==2){
+            if(ui_text_input("SEARCH",query,sizeof(query)))run_search_browser(query);
+        }
+        else if(choice==3){
             int id=ui_gallery_number(0);
             if(id>0){
                 Gallery direct;memset(&direct,0,sizeof(direct));
@@ -149,7 +227,7 @@ int main(int argc, char **argv) {
     }
 
     if (!write_ca_bundle()) {
-        ui_message("TLS", "Could not write CA bundle to Memory Stick.\n\nTriangle = quit");
+        ui_message("TLS", "Could not write CA bundle to Memory Stick.\n\n" SYM_TRIANGLE " quit");
         ui_wait_exit(); ui_shutdown(); sceKernelExitGame(); return 0;
     }
     if (!http_init()) {
