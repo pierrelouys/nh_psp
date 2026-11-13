@@ -7,7 +7,7 @@ app's logs land on the PC while it runs.
 ## Prerequisites
 
 - PSPDEV installed (found automatically at `~/pspdev`, `/usr/local/pspdev` or `/opt/pspdev`, or set `PSPDEV`),
-  plus `psp-pacman -S libintrafont`.
+.
 - PSPLink running on the PSP, connected by USB. `usbhostfs_pc` and `pspsh` come with PSPDEV.
 - At least one saved PSP Wi-Fi connection (the app lists them and asks which to use if there are several).
 - **WSL2:** usbipd-win on Windows and the PSP Type-B libusb-win32 driver (Zadig), as in the PSPDEV WSL guide.

@@ -1,9 +1,11 @@
 #include "app.h"
+#include "memprof.h"
 #include "http.h"
 #include <time.h>
 #include <sys/stat.h>
 
 static CURL *g_curl;
+static char g_ca_path[256];
 static char g_error[256];
 static size_t g_last_download_bytes;
 static double g_last_download_seconds;
@@ -78,16 +80,23 @@ static void set_error(const char *s) {
 
 int http_init(void) {
     g_error[0] = 0;
+    memprof_mark("curl-init-enter");
+    /* Resolve mutable path/settings state on the main thread before any
+     * per-image workers are started. */
+    snprintf(g_ca_path, sizeof(g_ca_path), "%s", nh_path("cacert.pem"));
+    (void)settings_force_fallback();
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
         set_error("curl_global_init failed");
         return 0;
     }
+    memprof_mark("curl-global-init-done");
     g_curl = curl_easy_init();
     if (!g_curl) {
         set_error("curl_easy_init failed");
         curl_global_cleanup();
         return 0;
     }
+    memprof_mark("curl-easy-handle-ready");
     return 1;
 }
 
@@ -353,7 +362,7 @@ int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes,
     /* PSP has no /etc/ssl/certs. Explicitly clear curl's build-time CA directory,
        then point mbedTLS at the bundle written to the Memory Stick. */
     curl_easy_setopt(g_curl, CURLOPT_CAPATH, NULL);
-    curl_easy_setopt(g_curl, CURLOPT_CAINFO, nh_path("cacert.pem"));
+    curl_easy_setopt(g_curl, CURLOPT_CAINFO, g_ca_path);
 
     if (trace) {
         curl_easy_setopt(g_curl, CURLOPT_VERBOSE, 1L);
@@ -461,7 +470,7 @@ int http_tls_probe(const char *url, int verify, HttpInfo *info) {
     curl_easy_setopt(g_curl, CURLOPT_SSL_VERIFYHOST, verify ? 2L : 0L);
     curl_easy_setopt(g_curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
     curl_easy_setopt(g_curl, CURLOPT_CAPATH, NULL);
-    curl_easy_setopt(g_curl, CURLOPT_CAINFO, nh_path("cacert.pem"));
+    curl_easy_setopt(g_curl, CURLOPT_CAINFO, g_ca_path);
     curl_easy_setopt(g_curl, CURLOPT_CERTINFO, 1L);
     curl_easy_setopt(g_curl, CURLOPT_WRITEFUNCTION, discard_body);
     curl_easy_setopt(g_curl, CURLOPT_ERRORBUFFER, errbuf);
@@ -537,7 +546,7 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
     curl_easy_setopt(g_curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(g_curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
     curl_easy_setopt(g_curl, CURLOPT_CAPATH, NULL);
-    curl_easy_setopt(g_curl, CURLOPT_CAINFO, nh_path("cacert.pem"));
+    curl_easy_setopt(g_curl, CURLOPT_CAINFO, g_ca_path);
     /* Verbose trace of the most recent request only (overwritten each time),
      * so a failure can be inspected without the log growing forever. */
     FILE *trace = nh_log_fopen("cache/curl-last.log","wb");
@@ -622,6 +631,160 @@ int http_get_to_memory(const char *url, unsigned char **data, size_t *len, size_
     if (ok) { g_prefer_fallback = 1; nh_diag("FETCH fallback worked; pinned IPs will be used for the rest of this session"); }
     nh_diag("FETCH %s total=%ums (includes failed system-dns attempt) url=%s", ok ? "done" : "FAILED", nh_ms() - t0, url ? url : "");
     return ok;
+}
+
+/* ---- Independent easy-handle path for simultaneous image downloads ---------
+ * The normal request path intentionally reuses g_curl and its transfer
+ * statistics. It must not be entered concurrently. Each image worker uses
+ * this path instead: its own easy handle, response buffer, error buffer and
+ * fallback attempt state. curl_global_init() has already run in http_init(). */
+typedef struct {
+    unsigned char *data;
+    size_t bytes;
+    size_t cap;
+    size_t max_bytes;
+} ParallelMemSink;
+
+static size_t write_parallel_mem(void *ptr, size_t size, size_t nmemb, void *userdata) {
+    ParallelMemSink *sink = (ParallelMemSink *)userdata;
+    size_t n = size * nmemb;
+    if (n > sink->max_bytes || sink->bytes > sink->max_bytes - n) return 0;
+    if (sink->bytes + n > sink->cap) {
+        size_t next = sink->cap ? sink->cap : 16384;
+        while (next < sink->bytes + n) {
+            if (next > sink->max_bytes / 2) { next = sink->max_bytes; break; }
+            next *= 2;
+        }
+        if (next < sink->bytes + n) return 0;
+        unsigned char *grown = (unsigned char *)realloc(sink->data, next);
+        if (!grown) return 0;
+        sink->data = grown;
+        sink->cap = next;
+    }
+    memcpy(sink->data + sink->bytes, ptr, n);
+    sink->bytes += n;
+    return n;
+}
+
+static int parallel_get_once(const char *url, unsigned char **data, size_t *len,
+                             size_t max_bytes, long *status, int fallback,
+                             int *curl_code, char *error, size_t error_cap) {
+    CURL *easy = NULL;
+    struct curl_slist *psp_resolve = NULL;
+    ParallelMemSink sink;
+    char errbuf[CURL_ERROR_SIZE];
+    CURLcode rc = CURLE_FAILED_INIT;
+    long code = 0;
+    memset(&sink, 0, sizeof(sink));
+    sink.max_bytes = max_bytes;
+    memset(errbuf, 0, sizeof(errbuf));
+    if (data) *data = NULL;
+    if (len) *len = 0;
+    if (status) *status = 0;
+    if (curl_code) *curl_code = (int)CURLE_FAILED_INIT;
+    if (error && error_cap) error[0] = 0;
+    if (!url || !data || !len || max_bytes == 0) {
+        if (error && error_cap) snprintf(error, error_cap, "invalid parallel HTTP arguments");
+        return 0;
+    }
+
+    easy = curl_easy_init();
+    if (!easy) {
+        if (error && error_cap) snprintf(error, error_cap, "curl_easy_init failed");
+        return 0;
+    }
+
+    psp_resolve = add_psp_resolve(url, fallback);
+    if (psp_resolve) curl_easy_setopt(easy, CURLOPT_RESOLVE, psp_resolve);
+    curl_easy_setopt(easy, CURLOPT_URL, url);
+    curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(easy, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(easy, CURLOPT_USERAGENT, "NHPSP/0.3 (PlayStation Portable homebrew)");
+    curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, "gzip");
+    curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(easy, CURLOPT_TIMEOUT, 45L);
+    curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(easy, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+    curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+    curl_easy_setopt(easy, CURLOPT_FRESH_CONNECT, 1L);
+    curl_easy_setopt(easy, CURLOPT_FORBID_REUSE, 1L);
+    curl_easy_setopt(easy, CURLOPT_TCP_NODELAY, 1L);
+    curl_easy_setopt(easy, CURLOPT_NOPROGRESS, 1L);
+    curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, write_parallel_mem);
+    curl_easy_setopt(easy, CURLOPT_WRITEDATA, &sink);
+    curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, errbuf);
+    curl_easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(easy, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
+    curl_easy_setopt(easy, CURLOPT_CAPATH, NULL);
+    curl_easy_setopt(easy, CURLOPT_CAINFO, g_ca_path);
+
+    rc = curl_easy_perform(easy);
+    curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &code);
+    if (status) *status = code;
+    if (curl_code) *curl_code = (int)rc;
+    curl_easy_cleanup(easy);
+    if (psp_resolve) curl_slist_free_all(psp_resolve);
+
+    if (rc != CURLE_OK) {
+        if (error && error_cap)
+            snprintf(error, error_cap, "%s", errbuf[0] ? errbuf : curl_easy_strerror(rc));
+        free(sink.data);
+        return 0;
+    }
+    if (code < 200 || code >= 300) {
+        if (error && error_cap) snprintf(error, error_cap, "HTTP status %ld", code);
+        free(sink.data);
+        return 0;
+    }
+    if (!sink.data || sink.bytes == 0) {
+        if (error && error_cap) snprintf(error, error_cap, "empty HTTP response");
+        free(sink.data);
+        return 0;
+    }
+
+    *data = sink.data;
+    *len = sink.bytes;
+    if (error && error_cap) error[0] = 0;
+    return 1;
+}
+
+int http_get_to_memory_threaded(const char *url, unsigned char **data, size_t *len,
+                                size_t max_bytes, long *status, int *fallback_worked,
+                                int *curl_code, char *error, size_t error_cap) {
+    int fallback = fallback_now();
+    int ok;
+    int local_code = (int)CURLE_FAILED_INIT;
+    if (fallback_worked) *fallback_worked = 0;
+    if (data) *data = NULL;
+    if (len) *len = 0;
+    if (status) *status = 0;
+    if (curl_code) *curl_code = (int)CURLE_FAILED_INIT;
+    if (error && error_cap) error[0] = 0;
+    if (!g_curl) {
+        if (error && error_cap) snprintf(error, error_cap, "HTTP is not initialized");
+        return 0;
+    }
+
+    ok = parallel_get_once(url, data, len, max_bytes, status, fallback,
+                           &local_code, error, error_cap);
+    if (curl_code) *curl_code = local_code;
+    if (ok) {
+        if (fallback && fallback_worked) *fallback_worked = 1;
+        return 1;
+    }
+
+    if (!fallback && fallback_host(url) >= 0 && is_connect_failure((CURLcode)local_code)) {
+        ok = parallel_get_once(url, data, len, max_bytes, status, 1,
+                               &local_code, error, error_cap);
+        if (curl_code) *curl_code = local_code;
+        if (ok && fallback_worked) *fallback_worked = 1;
+    }
+    return ok;
+}
+
+void http_note_fallback_success(void) {
+    g_prefer_fallback = 1;
 }
 
 int http_get_to_file(const char *url, const char *path, long *status) {

@@ -105,7 +105,7 @@ static int test_nh_tls_cert(void) {
     show_cert_probe("IMAGE CDN", "https://i.nhentai.net/", 1, &cv, cvok);
     show_cert_probe("IMAGE CDN", "https://i.nhentai.net/", 0, &cb, cbok);
 
-    FILE *fp = fopen(nh_path("cache/tls-probe-summary.txt"), "wb");
+    FILE *fp = settings_logging() ? fopen(nh_path("cache/tls-probe-summary.txt"), "wb") : NULL;
     if (fp) {
         fprintf(fp, "NHENTAI VERIFY ON\nIP=%s\nSUBJECT=%s\nISSUER=%s\nSTART=%s\nEXPIRES=%s\nVERIFY=%s\nCURL=%d HTTP=%ld ERROR=%s\n\n",
                 v.primary_ip, v.cert_subject, v.cert_issuer, v.cert_start, v.cert_expire, v.cert_verify, (int)v.curl_code, v.http_status, v.error);
@@ -241,17 +241,18 @@ int diagnostics_run(void) {
     int selected = 0;
     const int count = 10;
     for (;;) {
-        ui_clear(0xFF101216);
-        font_draw(10, 8, 2, "NHPSP DIAGNOSTICS", 0xFFFFFFFF);
-        font_draw(10, 29, 1, "NETWORK + TLS + IMAGE + NHENTAI", 0xFFAAAAAA);
+        ui_clear(UI_COLOR_BG);
+        font_draw(10, 8, 1, "NHPSP / DIAGNOSTICS", UI_COLOR_ALT);
+        font_draw(10, 24, 1, "NETWORK + TLS + IMAGE + NHENTAI", UI_COLOR_SUB);
+        ui_fill_rect(8, 39, 464, 1, UI_COLOR_LINE);
         for (int i=0; i<count; ++i) {
-            int y = 45 + i*21;
-            if (i == selected) ui_fill_rect(6, y-2, 468, 20, 0xFF305070);
+            int y = 45 + i*19;
             char line[120];
-            snprintf(line, sizeof(line), "%d  %s", i+1, test_name(i));
-            font_draw(12, y, 1, line, 0xFFFFFFFF);
+            snprintf(line, sizeof(line), "%02d  %s", i+1, test_name(i));
+            if (i == selected) font_draw(10, y, 1, ">", UI_COLOR_ACCENT);
+            font_draw(26, y, 1, line, i==selected?UI_COLOR_ACCENT:UI_COLOR_FG);
         }
-        font_draw(10, 260, 1, "X RUN   TRI NORMAL APP   D-PAD SELECT", 0xFFBBBBBB);
+        font_draw(10, 260, 1, "X RUN   TRI NORMAL APP   D-PAD SELECT", UI_COLOR_SUB);
         ui_present();
 
         int b = ui_poll();

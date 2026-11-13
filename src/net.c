@@ -4,6 +4,7 @@
  * Mode. Slot numbers are 1-based and are the same ids sceNetApctlConnect()
  * takes. sceUtilityCheckNetParam() returns 0 for slots that hold a config. */
 #include "app.h"
+#include "memprof.h"
 
 static char g_err[128] = "";
 
@@ -15,9 +16,13 @@ static void set_err(const char *what, int code) {
 
 int net_start(void) {
     int r;
+    memprof_mark("net-start-enter");
     if ((r = sceUtilityLoadNetModule(PSP_NET_MODULE_COMMON)) < 0) { set_err("Load net common failed", r); return 0; }
+    memprof_mark("psp-net-common-loaded");
     if ((r = sceUtilityLoadNetModule(PSP_NET_MODULE_INET)) < 0)   { set_err("Load net inet failed", r); return 0; }
+    memprof_mark("psp-net-inet-loaded");
     if ((r = pspSdkInetInit()) < 0)                               { set_err("Network init failed", r); return 0; }
+    memprof_mark("psp-inet-initialized");
     return 1;
 }
 

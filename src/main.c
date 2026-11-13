@@ -1,4 +1,5 @@
 #include "app.h"
+#include "memprof.h"
 
 PSP_MODULE_INFO("NHPSP", 0, 2, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER);
@@ -51,6 +52,7 @@ static int connect_wifi(void) {
     }
 
     int n = net_list_profiles(profiles, NET_MAX_PROFILES);
+    memprof_mark("wifi-profiles-enumerated");
     if (n <= 0) {
         ui_message("NETWORK", "No saved Wi-Fi connections.\n\nCreate one in Settings > Network Settings >\nInfrastructure Mode, then restart.\n\n" SYM_TRIANGLE " quit");
         return 0;
@@ -72,6 +74,7 @@ static int connect_wifi(void) {
         int connected = net_connect_profile(profiles[idx].id);
         net_progress_cb = NULL;
         if (connected) {
+            memprof_mark("wifi-connected-ip-acquired");
             ui_connect_status(g_conn_name, "Connected", net_signal_percent(), 0);
             sceKernelDelayThread(1200000);
             return 1;
@@ -255,31 +258,33 @@ static int run_favorites_browser(void){
     }
 }
 
-/* Settings: fallback IP behavior, logging, and the three pinned IPs. */
+/* Settings: display orientation, diagnostics, fallback IP behavior, and pinned IPs. */
 static void run_settings(void){
-    char labels[7][96];const char *ptrs[7];
+    char labels[8][96];const char *ptrs[8];
     int sel=0;
     for(;;){
         snprintf(labels[0],sizeof(labels[0]),"Always use fallback IPs: %s",settings_force_fallback()?"ON":"OFF");
         snprintf(labels[1],sizeof(labels[1]),"Logging: %s",settings_logging()?"ON":"OFF");
         snprintf(labels[2],sizeof(labels[2]),"Show free memory: %s",settings_show_free_memory()?"ON":"OFF");
-        for(int i=0;i<3;i++)snprintf(labels[3+i],sizeof(labels[0]),"%s IP: %s",settings_host(i),settings_ip(i));
-        snprintf(labels[6],sizeof(labels[6]),"Reset IPs to defaults");
-        for(int i=0;i<7;i++)ptrs[i]=labels[i];
-        sel=ui_pick_list_at("SETTINGS",SYM_CROSS " Change   Up/Down Move   " SYM_TRIANGLE " Back",ptrs,7,sel);
+        snprintf(labels[3],sizeof(labels[3]),"Tate mode (rotate PSP): %s",settings_tate_mode()?"ON":"OFF");
+        for(int i=0;i<3;i++)snprintf(labels[4+i],sizeof(labels[0]),"%s IP: %s",settings_host(i),settings_ip(i));
+        snprintf(labels[7],sizeof(labels[7]),"Reset IPs to defaults");
+        for(int i=0;i<8;i++)ptrs[i]=labels[i];
+        sel=ui_pick_list_at("SETTINGS",SYM_CROSS " Change   Up/Down Move   " SYM_TRIANGLE " Back",ptrs,8,sel);
         if(sel<0)return;
         if(sel==0)settings_set_force_fallback(!settings_force_fallback());
         else if(sel==1)settings_set_logging(!settings_logging());
         else if(sel==2)settings_set_show_free_memory(!settings_show_free_memory());
-        else if(sel>=3&&sel<=5){
-            int h=sel-3;char ip[16];snprintf(ip,sizeof(ip),"%s",settings_ip(h));
+        else if(sel==3)settings_set_tate_mode(!settings_tate_mode());
+        else if(sel>=4&&sel<=6){
+            int h=sel-4;char ip[16];snprintf(ip,sizeof(ip),"%s",settings_ip(h));
             char title[48];snprintf(title,sizeof(title),"IP: %s",settings_host(h));
             while(ui_text_input(title,ip,sizeof(ip))){
                 if(settings_set_ip(h,ip))break;
                 if(ui_error_choice("Not a valid IPv4 address.\n\n" SYM_CROSS " edit   " SYM_TRIANGLE " cancel")!=PSP_CTRL_CROSS)break;
             }
         }
-        else if(sel==6){
+        else if(sel==7){
             if(ui_error_choice("Reset all three IPs to defaults?\n\n" SYM_CROSS " yes   " SYM_TRIANGLE " no")==PSP_CTRL_CROSS)settings_reset_ips();
         }
     }
@@ -302,38 +307,53 @@ static int normal_app(void) {
 
 int main(int argc, char **argv) {
     nh_paths_init(argc > 0 ? argv[0] : NULL);
+    memprof_begin();
+    memprof_mark("paths-initialized");
     nh_diag_begin();
+    memprof_mark("diagnostics-started");
     setup_callbacks();
+    memprof_mark("exit-callback-thread");
     sceCtrlSetSamplingCycle(0);
     sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
 
-    if (!ui_init()) { sceKernelExitGame(); return 0; }
+    memprof_mark("before-ui-init");
+    if (!ui_init()) { memprof_mark("ui-init-failed"); memprof_end(); sceKernelExitGame(); return 0; }
+    memprof_mark("after-ui-init-font-and-framebuffers");
     if (settings_show_free_memory()) {
+        /* ui_present() performs the first probe after displaying this screen. */
         ui_message("NHPSP", "Measuring available memory...");
-        ui_free_memory_refresh();
     }
     nh_diag_mem("start");
+    memprof_mark("before-wifi-startup");
     int wifi = connect_wifi();
+    memprof_mark("after-wifi-startup");
     if (wifi != 1) {
         if (wifi == 0) ui_wait_exit();
-        net_stop(); ui_shutdown(); sceKernelExitGame(); return 0;
+        memprof_mark("wifi-startup-failed"); net_stop(); ui_shutdown(); memprof_end(); sceKernelExitGame(); return 0;
     }
 
+    memprof_mark("before-ca-bundle-write");
     if (!write_ca_bundle()) {
         ui_message("TLS", "Could not write CA bundle to Memory Stick.\n\n" SYM_TRIANGLE " quit");
-        ui_wait_exit(); ui_shutdown(); sceKernelExitGame(); return 0;
+        ui_wait_exit(); ui_shutdown(); memprof_mark("ca-bundle-write-failed"); memprof_end(); sceKernelExitGame(); return 0;
     }
+    memprof_mark("after-ca-bundle-write");
     if (!http_init()) {
         ui_message("HTTP", http_last_error());
-        ui_wait_exit(); ui_shutdown(); sceKernelExitGame(); return 0;
+        ui_wait_exit(); ui_shutdown(); memprof_mark("http-init-failed"); memprof_end(); sceKernelExitGame(); return 0;
     }
 
+    memprof_mark("after-curl-global-and-easy-init");
     nh_diag("APP network up, entering main menu");
     normal_app();
 
+    memprof_mark("before-http-shutdown");
     http_shutdown();
+    memprof_mark("after-http-shutdown");
     net_stop();
+    memprof_mark("after-network-shutdown");
     ui_shutdown();
+    memprof_end();
     sceKernelExitGame();
     return 0;
 }

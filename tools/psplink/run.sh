@@ -60,10 +60,6 @@ done
 if [[ ! -s "$ROOT/third_party/tiny_webp.h" ]]; then
   command -v curl >/dev/null 2>&1 || die "third_party/tiny_webp.h is missing and curl is not installed to fetch it."
 fi
-if [[ -z "$(find "$PSPDEV/psp" -name 'libintrafont.a' -print -quit 2>/dev/null)" ]]; then
-  warn "libintrafont not found under $PSPDEV/psp; if linking fails run: psp-pacman -S libintrafont"
-fi
-
 say "Building $APP as a PSPLink PRX"
 make -C "$ROOT" PSPLINK=1 -j"${JOBS:-2}"
 

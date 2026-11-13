@@ -28,11 +28,6 @@ jobs:
           cp third_party/tiny-webp-src/tiny_webp.h third_party/tiny_webp.h
           test -s third_party/tiny_webp.h
 
-      - name: Install PSP intraFont library
-        run: |
-          psp-pacman -Sy --noconfirm
-          psp-pacman -S --noconfirm libintrafont
-
       - name: Build
         run: make clean && make -j2
 

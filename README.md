@@ -1,6 +1,6 @@
 # NHPSP
 
-Standalone PSP manga reader using nHentai API, native PSP networking, WebP VP8 decoding, and intraFont.
+Standalone PSP manga reader using nHentai API, native PSP networking, WebP VP8 decoding, and an embedded Naga10 bitmap font.
 
 ## Navigation
 
@@ -28,7 +28,7 @@ The reader initially displays the page thumbnail. Press **Square** to request th
 
 ## Build
 
-`make` builds `EBOOT.PBP` (needs PSPDEV and `psp-pacman -S libintrafont`). The GitHub Actions workflow does the same and packages the Memory Stick layout.
+`make` builds `EBOOT.PBP` (needs PSPDEV). The GitHub Actions workflow does the same and packages the Memory Stick layout.
 
 ## Development with PSPLink
 

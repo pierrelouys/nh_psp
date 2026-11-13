@@ -20,10 +20,9 @@
 #include <string.h>
 #include <stdint.h>
 #include <ctype.h>
+#include "ui_theme.h"
 
-/* PSP button glyphs. font.c routes these code points to the PSP's own font
- * (jpn0.pgf), which has the real button shapes. Octal escapes on purpose: they
- * stop after 3 digits, so the next letter can never be swallowed. */
+/* PSP button glyphs use Naga10 where present; octal escapes keep UTF-8 exact. */
 #define SYM_CROSS    "\303\227"          /* U+00D7 */
 #define SYM_CIRCLE   "\342\227\213"      /* U+25CB */
 #define SYM_SQUARE   "\342\226\241"      /* U+25A1 */
@@ -86,11 +85,18 @@ void ui_read_input(uint32_t *pressed, uint32_t *held, int *analog_x, int *analog
 void ui_wait_exit(void);
 void ui_clear(uint32_t color);
 void ui_fill_rect(int x, int y, int w, int h, uint32_t color);
+void ui_fill_rect_alpha(int x, int y, int w, int h, uint32_t color);
 void ui_draw_bitmap(const uint32_t *pixels, int pw, int ph, int x, int y, int w, int h);
 void ui_draw_bitmap_crop(const uint32_t *pixels, int pw, int ph, int sx, int sy, int sw, int sh, int x, int y, int w, int h);
+/* Low-cost temporary nearest-sample path used only while the reader is actively panning. */
+void ui_draw_bitmap_crop_fast(const uint32_t *pixels, int pw, int ph, int sx, int sy, int sw, int sh, int x, int y, int w, int h);
+void ui_draw_bitmap_crop_tate(const uint32_t *pixels, int pw, int ph, int sx, int sy, int sw, int sh, int x, int y, int w, int h, int fast);
+void ui_bitmap_scale_cache_invalidate(void);
 void ui_present(void);
 int ui_free_memory_get(uint32_t *bytes);
 void ui_free_memory_refresh(void);
+void ui_free_memory_probe_pause(void);
+void ui_free_memory_probe_resume(void);
 void font_draw(int x, int y, int scale, const char *s, uint32_t color);
 void ui_draw_marquee(int x,int y,int w,int scale,const char *s,uint32_t color);
 void ui_connect_status(const char *name,const char *status,int pct,long secs);
@@ -123,6 +129,10 @@ void http_shutdown(void);
 int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes, long timeout_sec, HttpInfo *info);
 int http_get_to_file(const char *url, const char *path, long *status);
 int http_get_to_memory(const char *url, unsigned char **data, size_t *len, size_t max_bytes, long *status);
+int http_get_to_memory_threaded(const char *url, unsigned char **data, size_t *len,
+                                 size_t max_bytes, long *status, int *fallback_worked,
+                                 int *curl_code, char *error, size_t error_cap);
+void http_note_fallback_success(void);
 int http_tls_probe(const char *url, int verify, HttpInfo *info);
 double http_last_download_kbps(void);
 double http_current_download_kbps(void);
@@ -170,16 +180,18 @@ int nh_fetch_favorite(int id, Gallery *out);   /* metadata + thumbnail; 1 on suc
 int settings_force_fallback(void);
 int settings_logging(void);
 int settings_show_free_memory(void);
+int settings_tate_mode(void);
 void settings_set_force_fallback(int on);
 void settings_set_logging(int on);
 void settings_set_show_free_memory(int on);
+void settings_set_tate_mode(int on);
 const char *settings_host(int i);          /* i: 0 nhentai.net, 1 i., 2 t. */
 const char *settings_ip(int i);
 const char *settings_default_ip(int i);
 int settings_valid_ip(const char *s);
 int settings_set_ip(int i, const char *ip);
 void settings_reset_ips(void);
-FILE *nh_log_fopen(const char *rel, const char *mode);   /* NULL when logging is off */
+FILE *nh_log_fopen(const char *rel, const char *mode);   /* errors.log remains enabled; other logs obey setting */
 int fav_toggle_confirm(int id);
 
 /* diag.c: timeline log (diag.log). nh_ms() is ms since app start. */

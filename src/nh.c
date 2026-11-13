@@ -1,4 +1,5 @@
 #include "app.h"
+#include "memprof.h"
 
 static char g_err[256];
 extern int json_parse_gallery_list(const char *, Gallery *, int);
@@ -23,7 +24,7 @@ void nh_log_page_step(const GalleryInfo *info, int page, const char *stage, cons
 void nh_free_galleries(Gallery *g,int count){
     if(!g)return;
     for(int i=0;i<count;i++){
-        free(g[i].thumb_pixels); g[i].thumb_pixels=NULL;
+        image_free(g[i].thumb_pixels); g[i].thumb_pixels=NULL;
     }
 }
 
@@ -67,21 +68,181 @@ static int load_thumb_exact(Gallery *g){
 }
 
 
+typedef struct {
+    char url[256];
+    unsigned char *data;
+    size_t len;
+    long status;
+    int ok;
+    volatile int done;
+    int fallback_worked;
+    int curl_code;
+    unsigned int download_ms;
+    char error[192];
+} ThumbDownloadJob;
+
+static int thumb_download_worker(SceSize args, void *argp) {
+    ThumbDownloadJob *job = NULL;
+    unsigned int t0;
+    (void)args;
+    if (!argp) return -1;
+    /* sceKernelStartThread copies the argument bytes onto the new thread's
+     * stack. Pass a pointer value so the worker writes into the caller's
+     * still-live job record instead of a private copy. */
+    memcpy(&job, argp, sizeof(job));
+    if (!job) return -1;
+    t0 = nh_ms();
+    job->ok = http_get_to_memory_threaded(job->url, &job->data, &job->len,
+                                          512 * 1024, &job->status,
+                                          &job->fallback_worked,
+                                          &job->curl_code,
+                                          job->error, sizeof(job->error));
+    job->download_ms = nh_ms() - t0;
+    job->done=1;
+    return 0;
+}
+
+static void log_thumb_failure(const Gallery *g) {
+    char msg[256];
+    snprintf(msg, sizeof(msg), "thumbnail gallery=%d ext=%s url=%s",
+             g->id, g->thumb_ext[0] ? g->thumb_ext : "?", g->thumb_url);
+    append_context("thumbnail", g->id, 0, msg);
+}
+
 void nh_load_thumbs(Gallery *out,int count){
     unsigned int tl=nh_ms();
+    if (!out || count <= 0) return;
     nh_diag("THUMBS begin count=%d",count);
-    for(int i=0;i<count;i++){
-        char act[48];snprintf(act,sizeof(act),"Thumbnail %d/%d",i+1,count);http_set_activity(act);
-        int ok=load_thumb_exact(&out[i]);
-        if(!ok){
-            char msg[256];
-            snprintf(msg,sizeof(msg),"thumbnail gallery=%d ext=%s url=%s",
-                     out[i].id,out[i].thumb_ext[0]?out[i].thumb_ext:"?",out[i].thumb_url);
-            append_context("thumbnail",out[i].id,0,msg);
-            out[i].thumb_pixels=NULL;out[i].thumb_w=out[i].thumb_h=0;
+    memprof_mark("thumbnail-batch-begin");
+
+    /* Single images keep the established synchronous path. A batch gets one
+     * PSP user thread and one independent curl easy handle per image. */
+    if (count == 1 || count > MAX_GALLERIES) {
+        {int fetched=0;for (int i=0;i<count;i++) {
+            char act[64];
+            snprintf(act,sizeof(act),"Fetched %d/%d images",fetched,count);ui_loading_note(act);
+            snprintf(act,sizeof(act),"Thumbnail %d/%d",i+1,count);
+            http_set_activity(act);
+            if (!load_thumb_exact(&out[i])) {
+                log_thumb_failure(&out[i]);
+                out[i].thumb_pixels=NULL;
+                out[i].thumb_w=out[i].thumb_h=0;
+            } else fetched++;
+        }
+        {char act[64];snprintf(act,sizeof(act),"Fetched %d/%d images",fetched,count);ui_loading_note(act);}}
+        nh_diag("THUMBS done count=%d total=%ums mode=serial",count,nh_ms()-tl);
+    memprof_mark("thumbnail-batch-complete-serial");
+        return;
+    }
+
+    {
+        ThumbDownloadJob jobs[MAX_GALLERIES];
+        SceUID tids[MAX_GALLERIES];
+        int started[MAX_GALLERIES];
+        int fallback_preferred = 0;
+        memset(jobs, 0, sizeof(jobs));
+        memset(started, 0, sizeof(started));
+        for (int i=0;i<count;i++) tids[i] = -1;
+
+        /* The existing FREE counter temporarily allocates nearly all free
+         * heap. Do not run it while independent thumbnail workers are using
+         * curl and allocating their response buffers. Resume sampling after
+         * every worker has been joined. */
+        ui_free_memory_probe_pause();
+        http_set_activity("Downloading thumbnails in parallel");
+        nh_diag("THUMBS parallel launch count=%d stack=0x8000",count);
+        for (int i=0;i<count;i++) {
+            char name[32];
+            ThumbDownloadJob *job = &jobs[i];
+            if (!out[i].thumb_url[0]) {
+                snprintf(job->error,sizeof(job->error),"missing thumbnail URL");
+                nh_diag("THUMBS[%d] gallery=%d skipped: missing URL",i,out[i].id);
+                continue;
+            }
+            snprintf(job->url,sizeof(job->url),"%s",out[i].thumb_url);
+            snprintf(name,sizeof(name),"NH Thumb %d",i+1);
+            tids[i] = sceKernelCreateThread(name,thumb_download_worker,32,0x8000,PSP_THREAD_ATTR_USER,NULL);
+            if (tids[i] < 0) {
+                nh_diag("THUMBS[%d] gallery=%d create failed rc=0x%08X; will run serially",i,out[i].id,(unsigned)tids[i]);
+                continue;
+            }
+            {
+                ThumbDownloadJob *arg = job;
+                int sr = sceKernelStartThread(tids[i],sizeof(arg),&arg);
+                if (sr < 0) {
+                    nh_diag("THUMBS[%d] gallery=%d start failed rc=0x%08X; will run serially",i,out[i].id,(unsigned)sr);
+                    sceKernelDeleteThread(tids[i]);
+                    tids[i] = -1;
+                    continue;
+                }
+                started[i] = 1;
+                nh_diag("THUMBS[%d] gallery=%d worker started tid=%d url=%s",i,out[i].id,(int)tids[i],job->url);
+            }
+        }
+
+        /* Report completed downloads as workers finish, not only after the
+         * slowest request has joined. */
+        { int shown=-1, active=0, finished=0; for(int i=0;i<count;i++)if(started[i])active++;
+          while(finished<active){int done=0;finished=0;for(int i=0;i<count;i++)if(started[i]&&jobs[i].done){finished++;if(jobs[i].ok)done++;}if(done!=shown){char act[64];snprintf(act,sizeof(act),"Fetched %d/%d images",done,count);ui_loading_note(act);shown=done;}sceKernelDelayThread(50000);} }
+        /* Join every started downloader before decoding or using the shared
+         * legacy CURL handle for any thread-creation fallback. */
+        for (int i=0;i<count;i++) {
+            if (!started[i]) continue;
+            {
+                int wr = sceKernelWaitThreadEnd(tids[i],NULL);
+                nh_diag("THUMBS[%d] gallery=%d worker joined tid=%d rc=%d ok=%d curl=%d http=%ld bytes=%lu ms=%u error=%s",
+                        i,out[i].id,(int)tids[i],wr,jobs[i].ok,jobs[i].curl_code,jobs[i].status,
+                        (unsigned long)jobs[i].len,jobs[i].download_ms,
+                        jobs[i].error[0]?jobs[i].error:"none");
+            }
+            sceKernelDeleteThread(tids[i]);
+            if (jobs[i].fallback_worked) fallback_preferred = 1;
+        }
+        ui_free_memory_probe_resume();
+        {int fetched=0;char act[64];for(int i=0;i<count;i++)if(started[i]&&jobs[i].ok)fetched++;snprintf(act,sizeof(act),"Fetched %d/%d images",fetched,count);ui_loading_note(act);}
+        if (fallback_preferred) http_note_fallback_success();
+
+        /* The image decoders and Gallery state remain main-thread-only. */
+        for (int i=0;i<count;i++) {
+            unsigned int dt;
+            int ok = 0;
+            if (!started[i]) {
+                char act[48];
+                snprintf(act,sizeof(act),"Thumbnail %d/%d (serial fallback)",i+1,count);
+                http_set_activity(act);
+                ok = load_thumb_exact(&out[i]);
+                if (!ok) log_thumb_failure(&out[i]);
+                continue;
+            }
+            if (jobs[i].ok && jobs[i].data && jobs[i].len) {
+                dt = nh_ms();
+                ok = image_load_memory(jobs[i].data,jobs[i].len,
+                                       &out[i].thumb_pixels,&out[i].thumb_w,
+                                       &out[i].thumb_h,96,96);
+                nh_diag("THUMB gallery=%d parallel_download=%ums decode=%ums bytes=%lu %s",
+                        out[i].id,jobs[i].download_ms,nh_ms()-dt,
+                        (unsigned long)jobs[i].len,ok?"ok":"DECODE FAILED");
+                if (!ok) {
+                    char detail[192];
+                    snprintf(detail,sizeof(detail),"parallel decoder failed: %s",image_last_error());
+                    append_context("thumbnail-decode",out[i].id,0,detail);
+                }
+            } else {
+                nh_diag("THUMB gallery=%d parallel download FAILED curl=%d http=%ld: %s",
+                        out[i].id,jobs[i].curl_code,jobs[i].status,
+                        jobs[i].error[0]?jobs[i].error:"unknown error");
+            }
+            free(jobs[i].data);
+            jobs[i].data = NULL;
+            if (!ok) {
+                log_thumb_failure(&out[i]);
+                out[i].thumb_pixels=NULL;
+                out[i].thumb_w=out[i].thumb_h=0;
+            }
         }
     }
-    nh_diag("THUMBS done count=%d total=%ums",count,nh_ms()-tl);
+    nh_diag("THUMBS done count=%d total=%ums mode=parallel",count,nh_ms()-tl);
+    memprof_mark("thumbnail-batch-complete");
 }
 
 /* Returns count, 0 if the response held no galleries, -1 if the request failed. */
