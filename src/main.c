@@ -262,22 +262,24 @@ static void run_settings(void){
     for(;;){
         snprintf(labels[0],sizeof(labels[0]),"Always use fallback IPs: %s",settings_force_fallback()?"ON":"OFF");
         snprintf(labels[1],sizeof(labels[1]),"Logging: %s",settings_logging()?"ON":"OFF");
-        for(int i=0;i<3;i++)snprintf(labels[2+i],sizeof(labels[0]),"%s IP: %s",settings_host(i),settings_ip(i));
-        snprintf(labels[5],sizeof(labels[5]),"Reset IPs to defaults");
-        for(int i=0;i<6;i++)ptrs[i]=labels[i];
-        sel=ui_pick_list_at("SETTINGS",SYM_CROSS " Change   Up/Down Move   " SYM_TRIANGLE " Back",ptrs,6,sel);
+        snprintf(labels[2],sizeof(labels[2]),"Show free memory: %s",settings_show_free_memory()?"ON":"OFF");
+        for(int i=0;i<3;i++)snprintf(labels[3+i],sizeof(labels[0]),"%s IP: %s",settings_host(i),settings_ip(i));
+        snprintf(labels[6],sizeof(labels[6]),"Reset IPs to defaults");
+        for(int i=0;i<7;i++)ptrs[i]=labels[i];
+        sel=ui_pick_list_at("SETTINGS",SYM_CROSS " Change   Up/Down Move   " SYM_TRIANGLE " Back",ptrs,7,sel);
         if(sel<0)return;
         if(sel==0)settings_set_force_fallback(!settings_force_fallback());
         else if(sel==1)settings_set_logging(!settings_logging());
-        else if(sel>=2&&sel<=4){
-            int h=sel-2;char ip[16];snprintf(ip,sizeof(ip),"%s",settings_ip(h));
+        else if(sel==2)settings_set_show_free_memory(!settings_show_free_memory());
+        else if(sel>=3&&sel<=5){
+            int h=sel-3;char ip[16];snprintf(ip,sizeof(ip),"%s",settings_ip(h));
             char title[48];snprintf(title,sizeof(title),"IP: %s",settings_host(h));
             while(ui_text_input(title,ip,sizeof(ip))){
                 if(settings_set_ip(h,ip))break;
                 if(ui_error_choice("Not a valid IPv4 address.\n\n" SYM_CROSS " edit   " SYM_TRIANGLE " cancel")!=PSP_CTRL_CROSS)break;
             }
         }
-        else if(sel==5){
+        else if(sel==6){
             if(ui_error_choice("Reset all three IPs to defaults?\n\n" SYM_CROSS " yes   " SYM_TRIANGLE " no")==PSP_CTRL_CROSS)settings_reset_ips();
         }
     }
@@ -306,6 +308,11 @@ int main(int argc, char **argv) {
     sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
 
     if (!ui_init()) { sceKernelExitGame(); return 0; }
+    if (settings_show_free_memory()) {
+        ui_message("NHPSP", "Measuring available memory...");
+        ui_free_memory_refresh();
+    }
+    nh_diag_mem("start");
     int wifi = connect_wifi();
     if (wifi != 1) {
         if (wifi == 0) ui_wait_exit();

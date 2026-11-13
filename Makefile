@@ -9,7 +9,7 @@ TARGET = nhpsp
 OBJS = src/main.o src/http.o src/nh.o src/json.o src/ui.o src/font.o src/reader.o src/image.o src/ca_bundle.o src/webp_impl.o src/paths.o src/net.o src/timefix.o src/favorites.o src/settings.o src/diag.o
 
 INCDIR = src
-CFLAGS = -O2 -G0 -Wall -Wextra -std=c99 -fno-strict-aliasing -MMD -MP
+CFLAGS = -O2 -G0 -Wall -Wextra -std=c99 -fno-strict-aliasing -fno-builtin-malloc -fno-builtin-realloc -fno-builtin-free -MMD -MP
 LIBS = -lintrafont -lpspgu -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -ljpeg -lpng -lgif -lz -lm -lpsprtc -lpsppower
 
 ifeq ($(PSPLINK),1)

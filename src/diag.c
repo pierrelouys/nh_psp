@@ -5,7 +5,6 @@
  * survives a crash or a hang. */
 #include "app.h"
 #include <stdarg.h>
-#include <malloc.h>
 #include <time.h>
 #include <psppower.h>
 
@@ -37,9 +36,11 @@ void nh_diag(const char *fmt, ...) {
 }
 
 void nh_diag_mem(const char *tag) {
-    struct mallinfo mi = mallinfo();
-    nh_diag("MEM %s heap_used=%.2fMB heap_free=%.2fMB heap_arena=%.2fMB", tag ? tag : "",
-            (double)mi.uordblks / 1048576.0, (double)mi.fordblks / 1048576.0, (double)mi.arena / 1048576.0);
+    uint32_t free_bytes = 0;
+    if (ui_free_memory_get(&free_bytes))
+        nh_diag("MEM %s malloc_free=%.2fMiB (sampled)", tag ? tag : "", (double)free_bytes / 1048576.0);
+    else
+        nh_diag("MEM %s malloc_free=unavailable", tag ? tag : "");
 }
 
 void nh_diag_begin(void) {
@@ -59,5 +60,4 @@ void nh_diag_begin(void) {
     nh_diag("CFG force_fallback=%d logging=%d ip[nhentai.net]=%s ip[i.]=%s ip[t.]=%s",
             settings_force_fallback(), settings_logging(), settings_ip(0), settings_ip(1), settings_ip(2));
     nh_diag("CFG http connect_timeout=15s total_timeout=45s (get_to_memory)");
-    nh_diag_mem("start");
 }

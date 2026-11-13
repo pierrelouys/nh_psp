@@ -89,6 +89,8 @@ void ui_fill_rect(int x, int y, int w, int h, uint32_t color);
 void ui_draw_bitmap(const uint32_t *pixels, int pw, int ph, int x, int y, int w, int h);
 void ui_draw_bitmap_crop(const uint32_t *pixels, int pw, int ph, int sx, int sy, int sw, int sh, int x, int y, int w, int h);
 void ui_present(void);
+int ui_free_memory_get(uint32_t *bytes);
+void ui_free_memory_refresh(void);
 void font_draw(int x, int y, int scale, const char *s, uint32_t color);
 void ui_draw_marquee(int x,int y,int w,int scale,const char *s,uint32_t color);
 void ui_connect_status(const char *name,const char *status,int pct,long secs);
@@ -167,8 +169,10 @@ int nh_fetch_favorite(int id, Gallery *out);   /* metadata + thumbnail; 1 on suc
 /* settings.c: settings.txt next to the app. */
 int settings_force_fallback(void);
 int settings_logging(void);
+int settings_show_free_memory(void);
 void settings_set_force_fallback(int on);
 void settings_set_logging(int on);
+void settings_set_show_free_memory(int on);
 const char *settings_host(int i);          /* i: 0 nhentai.net, 1 i., 2 t. */
 const char *settings_ip(int i);
 const char *settings_default_ip(int i);

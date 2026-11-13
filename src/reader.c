@@ -1,6 +1,5 @@
 #include "app.h"
 #include "font.h"
-#include <malloc.h>
 
 
 static void draw_reader(const uint32_t *pix,int iw,int ih,int page,int total,int zoom,int panx,int pany,int full,int diagnostics){
@@ -24,15 +23,12 @@ static void draw_reader(const uint32_t *pix,int iw,int ih,int page,int total,int
     if(diagnostics){
         ui_fill_rect(0,246,480,26,0xE0000000);
         char d[112];
-        struct mallinfo mi=mallinfo();
-        size_t heap_total=(mi.arena>0)?(size_t)mi.arena:0;
-        size_t heap_used=(mi.uordblks>0)?(size_t)mi.uordblks:0;
-        size_t heap_free=(mi.fordblks>0)?(size_t)mi.fordblks:0;
-        snprintf(d,sizeof(d),"HEAP %.1f/%.1f MB F %.1f   DL %.1f KB/s",
-                 (double)heap_used/(1024.0*1024.0),
-                 (double)heap_total/(1024.0*1024.0),
-                 (double)heap_free/(1024.0*1024.0),
-                 http_current_download_kbps());
+        uint32_t free_bytes = 0;
+        if (ui_free_memory_get(&free_bytes))
+            snprintf(d,sizeof(d),"FREE %.2f MiB   DL %.1f KB/s",
+                     (double)free_bytes/(1024.0*1024.0),http_current_download_kbps());
+        else
+            snprintf(d,sizeof(d),"FREE --   DL %.1f KB/s",http_current_download_kbps());
         font_draw(8,249,1,d,0xFFFFFFFF);
     }
     ui_present();
