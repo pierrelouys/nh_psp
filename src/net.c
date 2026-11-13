@@ -7,6 +7,7 @@
 #include "memprof.h"
 
 static char g_err[128] = "";
+static int g_last_profile_id = 0;
 
 const char *net_last_error(void) { return g_err; }
 
@@ -48,10 +49,31 @@ void (*net_progress_cb)(int state, long secs) = NULL;
 
 int net_connect_profile(int id) {
     int r, state = 0;
-    /* Safe to call when not connected; needed when retrying another profile. */
-    sceNetApctlDisconnect();
-    unsigned int t0 = nh_ms(), last_change = t0;
+    unsigned int t0, last_change;
     int prev = -1;
+    if (id > 0) g_last_profile_id = id;
+    /* A weak-link drop can leave the APCTL state reporting an existing
+     * association even though TCP traffic is dead. Force a disconnect and
+     * wait for state 0 before requesting a fresh association and IP lease. */
+    sceNetApctlDisconnect();
+    for (int i = 0; i < 50; ++i) {
+        r = sceNetApctlGetState(&state);
+        if (r < 0) {
+            set_err("Could not read Wi-Fi state while disconnecting", r);
+            nh_diag("WIFI disconnect state read failed rc=0x%08X", (unsigned)r);
+            return 0;
+        }
+        if (state == 0) break;
+        if (net_progress_cb) net_progress_cb(0, i / 10);
+        sceKernelDelayThread(100000);
+    }
+    if (state != 0) {
+        snprintf(g_err, sizeof(g_err), "Timed out waiting for Wi-Fi to disconnect before reconnecting");
+        nh_diag("WIFI disconnect wait timed out state=%d", state);
+        return 0;
+    }
+    t0 = nh_ms();
+    last_change = t0;
     nh_diag("WIFI connect profile=%d begin signal=%d%%", id, net_signal_percent());
     if ((r = sceNetApctlConnect(id)) < 0) { set_err("Connect request failed", r); nh_diag("WIFI connect request failed 0x%08X", (unsigned)r); return 0; }
 
@@ -67,6 +89,57 @@ int net_connect_profile(int id) {
     nh_diag("WIFI timed out after %ums stuck in state %d", nh_ms() - t0, state);
     snprintf(g_err, sizeof(g_err), "Timed out waiting for an IP address");
     return 0;
+}
+
+int net_reconnect_last_profile(void) {
+    if (g_last_profile_id <= 0) { snprintf(g_err,sizeof(g_err),"No previously selected Wi-Fi profile"); return 0; }
+    return net_connect_profile(g_last_profile_id);
+}
+
+/* Shared handler for failed API, image, and favorite requests. Reconnect is
+ * deliberately a distinct third menu choice: it forces an AP disconnect and
+ * a fresh association/IP acquisition even when the PSP's status page still
+ * reports that it is online. A failed reconnect returns to the same menu
+ * instead of silently retrying the HTTP request over a dead route. */
+static void reconnect_progress(int state, long secs) {
+    const char *what = state == 1 ? "Searching for network..." :
+                       state == 2 ? "Joining network..." :
+                       state == 3 ? "Getting IP address..." : "Reconnecting...";
+    ui_connect_status("Saved Wi-Fi profile", what, net_signal_percent(), secs);
+}
+
+int net_request_failure_choice(const char *message) {
+    char current[384];
+    if (message) snprintf(current, sizeof(current), "%s", message);
+    else snprintf(current, sizeof(current), "The network request failed.");
+
+    for (;;) {
+        int choice;
+        if (!g_running) return 0;
+        choice = ui_network_error_choice(current);
+        if (choice == 0) return 0; /* Back */
+        if (choice == 1) return 1; /* Retry request */
+
+        ui_message("WI-FI", "Reconnecting to the saved Wi-Fi profile...");
+        {
+            void (*previous_progress)(int, long) = net_progress_cb;
+            int connected;
+            net_progress_cb = reconnect_progress;
+            connected = net_reconnect_last_profile();
+            net_progress_cb = previous_progress;
+            if (connected) {
+                ui_message("WI-FI", "Wi-Fi reconnected. Retrying the request...");
+                return 1;
+            }
+        }
+        {
+            char failed[384];
+            snprintf(failed, sizeof(failed),
+                     "Reconnect failed.\n%s\n\nOriginal request: %.150s\n\nChoose Retry, Back, or Reconnect Wi-Fi again.",
+                     net_last_error(), message ? message : "network request");
+            snprintf(current, sizeof(current), "%s", failed);
+        }
+    }
 }
 
 void net_stop(void) {

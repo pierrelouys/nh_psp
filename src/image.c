@@ -6,6 +6,9 @@
 #include <gif_lib.h>
 #include <setjmp.h>
 #include <math.h>
+#include <psppower.h>
+#include <pspjpeg.h>
+#include <psputility_avmodules.h>
 #include "../third_party/tiny_webp.h"
 
 typedef struct { const unsigned char *p; size_t len, pos; } PngMem;
@@ -35,6 +38,148 @@ typedef struct {
 #define IMAGE_FILTER_RING 8
 
 static char g_image_error[256];
+static void image_set_error(const char *fmt, ...);
+
+static void image_report_activity(const char *text) {
+    ui_loading_note(text);
+    http_set_activity(text);
+}
+
+/* Keep the CPU at the fastest supported decode clock only while image work is
+ * active. Restore the exact CPU/bus frequencies that were in effect before
+ * entering the decoder, including early-error exits. */
+typedef struct {
+    int active;
+    int cpu;
+    int bus;
+} ImageClockBoost;
+
+static void image_clock_boost_begin(ImageClockBoost *clock) {
+    int rc;
+    if (!clock) return;
+    memset(clock, 0, sizeof(*clock));
+    clock->cpu = scePowerGetCpuClockFrequency();
+    clock->bus = scePowerGetBusClockFrequency();
+    if (clock->cpu <= 0 || clock->bus <= 0) return;
+    if (clock->cpu >= 333 && clock->bus >= 166) return;
+    rc = scePowerSetClockFrequency(333, 333, 166);
+    if (rc == 0) clock->active = 1;
+    else nh_diag("image decode could not request 333/333/166 MHz: 0x%08X", (unsigned int)rc);
+}
+
+static void image_clock_boost_end(ImageClockBoost *clock) {
+    int pll, rc;
+    if (!clock || !clock->active) return;
+    pll = clock->cpu;
+    if (clock->bus * 2 > pll) pll = clock->bus * 2;
+    if (pll > 333) pll = 333;
+    if (pll < 19) pll = 19;
+    rc = scePowerSetClockFrequency(pll, clock->cpu, clock->bus);
+    if (rc < 0) nh_diag("image decode could not restore %d/%d MHz: 0x%08X",
+                        clock->cpu, clock->bus, (unsigned int)rc);
+    clock->active = 0;
+}
+
+/* Batch callers boost once at the first decode, keep the CPU at 333 MHz
+ * through all remaining decodes, and restore the original clock after the
+ * entire thumbnail batch has finished. */
+static ImageClockBoost g_image_batch_clock;
+static int g_image_batch_scope;
+
+void image_decode_batch_begin(void) {
+    if (!g_image_batch_scope) {
+        image_clock_boost_begin(&g_image_batch_clock);
+        g_image_batch_scope = 1;
+        if (g_image_batch_clock.active)
+            nh_diag("IMAGE batch clock boosted cpu=%d bus=%d",
+                    scePowerGetCpuClockFrequency(), scePowerGetBusClockFrequency());
+    }
+}
+
+void image_decode_batch_end(void) {
+    if (g_image_batch_scope) {
+        int changed = g_image_batch_clock.active;
+        image_clock_boost_end(&g_image_batch_clock);
+        g_image_batch_scope = 0;
+        if (changed)
+            nh_diag("IMAGE batch clock restored cpu=%d bus=%d",
+                    scePowerGetCpuClockFrequency(), scePowerGetBusClockFrequency());
+    }
+}
+
+static int g_psp_jpeg_module_loaded;
+static int g_psp_jpeg_initialized;
+
+/* sceJpeg is the firmware JPEG decoder backed by the PSP Media Engine. It
+ * accepts 4:2:0 baseline JPEG. The application selects this route explicitly
+ * from the JPEG SOF sampling factors; a failure after selection is reported
+ * as a decode error, never hidden by retrying a different decoder. */
+static int image_psp_jpeg_init(void) {
+    int rc;
+    if (g_psp_jpeg_initialized) return 1;
+    if (!g_psp_jpeg_module_loaded) {
+        rc = sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
+        if (rc < 0) {
+            image_set_error("Media Engine AVCODEC module load failed: 0x%08X", (unsigned int)rc);
+            return 0;
+        }
+        g_psp_jpeg_module_loaded = 1;
+    }
+    rc = sceJpegInitMJpeg();
+    if (rc < 0) {
+        image_set_error("Media Engine JPEG init failed: 0x%08X", (unsigned int)rc);
+        return 0;
+    }
+    g_psp_jpeg_initialized = 1;
+    return 1;
+}
+
+/* Return 1 only for baseline, three-component YCbCr 4:2:0 JPEGs supported by
+ * sceJpegDecodeMJpeg. Unsupported sampling/progressive JPEGs remain on the
+ * regular libjpeg path; supported files never silently drop back on errors. */
+static int image_jpeg_420_info(const unsigned char *data, size_t len,
+                               int *width, int *height) {
+    size_t pos = 2;
+    if (!data || len < 4 || data[0] != 0xFF || data[1] != 0xD8) return 0;
+    while (pos + 4 <= len) {
+        unsigned int marker;
+        size_t seglen;
+        while (pos < len && data[pos] != 0xFF) ++pos;
+        while (pos < len && data[pos] == 0xFF) ++pos;
+        if (pos >= len) break;
+        marker = data[pos++];
+        if (marker == 0xD9 || marker == 0xDA) break;
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
+        if (pos + 2 > len) break;
+        seglen = ((size_t)data[pos] << 8) | data[pos + 1];
+        if (seglen < 2 || seglen > len - pos) break;
+        if (marker == 0xC0) {
+            const unsigned char *sof = data + pos + 2;
+            unsigned int components;
+            int h, w;
+            if (seglen < 8) return 0;
+            h = ((int)sof[1] << 8) | sof[2];
+            w = ((int)sof[3] << 8) | sof[4];
+            components = sof[5];
+            if (components != 3 || seglen < (size_t)(8 + 3 * components)) return 0;
+            /* Sampling factors, not component labels, identify the 4:2:0
+             * Y/Cb/Cr layout; JPEG component IDs are not fixed by the format. */
+            if (sof[7] != 0x22 || sof[10] != 0x11 || sof[13] != 0x11) return 0;
+            if (w <= 0 || h <= 0 ||
+                (unsigned long long)w * (unsigned long long)h > IMAGE_MAX_PIXELS)
+                return 0;
+            if (width) *width = w;
+            if (height) *height = h;
+            return 1;
+        }
+        /* Other SOF markers include progressive/non-baseline variants. */
+        if (marker >= 0xC1 && marker <= 0xCF &&
+            marker != 0xC4 && marker != 0xC8 && marker != 0xCC)
+            return 0;
+        pos += seglen;
+    }
+    return 0;
+}
 
 /* The PSP framebuffer's packed image convention used by this app is
  * AABBGGRR (little-endian bytes R,G,B,A). */
@@ -53,6 +198,20 @@ static void image_set_error(const char *fmt, ...) {
 
 const char *image_last_error(void) {
     return g_image_error[0] ? g_image_error : "none";
+}
+
+void image_shutdown(void) {
+    image_decode_batch_end();
+    if (g_psp_jpeg_initialized) {
+        int rc = sceJpegFinishMJpeg();
+        if (rc < 0) nh_diag("JPEG Media Engine finish failed: 0x%08X", (unsigned int)rc);
+        g_psp_jpeg_initialized = 0;
+    }
+    if (g_psp_jpeg_module_loaded) {
+        int rc = sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
+        if (rc < 0) nh_diag("AVCODEC module unload failed: 0x%08X", (unsigned int)rc);
+        g_psp_jpeg_module_loaded = 0;
+    }
 }
 
 const char *image_detect_type(const unsigned char *data, size_t len) {
@@ -390,6 +549,74 @@ static void image_sink_dispose(ImageSink *sink) {
     memset(sink, 0, sizeof(*sink));
 }
 
+static int load_psp_jpeg_420_thumb(const unsigned char *data, size_t len,
+                                   uint32_t **pixels, int *outw, int *outh,
+                                   int max_w, int max_h) {
+    int width = 0, height = 0, rc, created = 0;
+    size_t rgba_bytes;
+    unsigned char *rgba = NULL;
+    ImageSink sink;
+    int result = 0;
+
+    if (!image_jpeg_420_info(data, len, &width, &height)) return 0;
+    if (!image_psp_jpeg_init()) return -1;
+    rgba_bytes = (size_t)width * (size_t)height * 4U;
+    rgba = (unsigned char *)malloc(rgba_bytes);
+    if (!rgba) {
+        image_set_error("Media Engine JPEG output allocation failed (%lu bytes)",
+                        (unsigned long)rgba_bytes);
+        return -1;
+    }
+    rc = sceJpegCreateMJpeg(width, height);
+    if (rc < 0) {
+        image_set_error("Media Engine JPEG context create failed: 0x%08X", (unsigned int)rc);
+        goto done;
+    }
+    created = 1;
+    image_report_activity("Media Engine JPEG decode");
+    rc = sceJpegDecodeMJpeg((u8 *)data, (SceSize)len, rgba, 0);
+    if (rc < 0) {
+        image_set_error("Media Engine JPEG decode failed: 0x%08X", (unsigned int)rc);
+        goto done;
+    }
+    if (((unsigned int)rc >> 16) != (unsigned int)width ||
+        ((unsigned int)rc & 0xFFFFU) != (unsigned int)height) {
+        image_set_error("Media Engine JPEG dimensions mismatch: %dx%d != %dx%d",
+                        (int)((unsigned int)rc >> 16), (int)((unsigned int)rc & 0xFFFFU),
+                        width, height);
+        goto done;
+    }
+
+    image_report_activity("Resizing thumbnail");
+    memset(&sink, 0, sizeof(sink));
+    if (!image_sink_init(&sink, width, height, max_w, max_h)) goto done;
+    for (int y = 0; y < height; ++y) {
+        const unsigned char *row = rgba + (size_t)y * (size_t)width * 4U;
+        for (int x = 0; x < width; ++x) {
+            const unsigned char *q = row + (size_t)x * 4U;
+            image_sink_put(&sink, x, y, q[0], q[1], q[2], q[3]);
+        }
+    }
+    result = image_sink_finish(&sink, pixels, outw, outh);
+    image_sink_dispose(&sink);
+    if (result) g_image_error[0] = 0;
+
+done:
+    if (created) {
+        int delete_rc = sceJpegDeleteMJpeg();
+        if (delete_rc < 0 && result) {
+            if (pixels && *pixels) { free(*pixels); *pixels = NULL; }
+            if (outw) *outw = 0;
+            if (outh) *outh = 0;
+            image_set_error("Media Engine JPEG context delete failed: 0x%08X",
+                            (unsigned int)delete_rc);
+            result = 0;
+        }
+    }
+    free(rgba);
+    return result ? 1 : -1;
+}
+
 static jmp_buf g_jpeg_jmp;
 static void jpeg_error_exit(j_common_ptr cinfo) {
     (void)cinfo;
@@ -627,17 +854,182 @@ static void image_webp_rgba_to_native_inplace(unsigned char *rgba, size_t count)
     }
 }
 
+/* Average a rectangular region of a single-channel plane. Tiny WebP
+ * thumbnails are reduced as YUV before RGB conversion: this avoids converting
+ * every decoded source pixel to RGBA and then feeding it through Lanczos. */
+static unsigned int image_plane_box_average(const unsigned char *plane,
+                                            int stride,
+                                            int x0, int y0,
+                                            int x1, int y1) {
+    uint32_t sum = 0;
+    unsigned int count = 0;
+    for (int y = y0; y < y1; ++y) {
+        const unsigned char *row = plane + (size_t)y * (size_t)stride;
+        for (int x = x0; x < x1; ++x) {
+            sum += row[x];
+            ++count;
+        }
+    }
+    return count ? (unsigned int)((sum + count / 2U) / count) : 0U;
+}
+
+static unsigned int image_clamp_u8(int value) {
+    if (value < 0) return 0U;
+    if (value > 255) return 255U;
+    return (unsigned int)value;
+}
+
+/* Lossy WebP is 4:2:0. Its decoder can return the native Y/U/V planes; average
+ * those planes into thumbnail-sized samples, then convert only the output
+ * pixels. This is a single, explicit decode path: allocation or decode errors
+ * are returned to the caller and are never retried through RGBA/Lanczos. */
+static int image_webp_yuv_thumbnail(unsigned char *decoded,
+                                    int source_w, int source_h,
+                                    uint32_t **pixels, int *outw, int *outh,
+                                    int max_w, int max_h) {
+    unsigned char *plane_y = NULL, *plane_u = NULL, *plane_v = NULL;
+    int luma_stride = 0, chroma_stride = 0;
+    int target_w = 0, target_h = 0;
+    uint32_t *output;
+    int chroma_w, chroma_h;
+
+    twp_unpack_yuv(decoded, source_w, source_h,
+                   &plane_y, &plane_u, &plane_v, NULL,
+                   &luma_stride, &chroma_stride, NULL);
+    if (!plane_y || !plane_u || !plane_v || luma_stride <= 0 || chroma_stride <= 0) {
+        image_set_error("WebP YUV plane unpack failed");
+        return 0;
+    }
+
+    image_target_size(source_w, source_h, max_w, max_h, &target_w, &target_h);
+    output = (uint32_t *)malloc((size_t)target_w * (size_t)target_h * sizeof(uint32_t));
+    if (!output) {
+        image_set_error("WebP thumbnail output allocation failed: %dx%d", target_w, target_h);
+        return 0;
+    }
+    chroma_w = (source_w + 1) / 2;
+    chroma_h = (source_h + 1) / 2;
+
+    for (int dy = 0; dy < target_h; ++dy) {
+        int sy0 = (int)((long long)dy * source_h / target_h);
+        int sy1 = (int)((long long)(dy + 1) * source_h / target_h);
+        int cy0, cy1;
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        cy0 = sy0 >> 1;
+        cy1 = (sy1 + 1) >> 1;
+        if (cy1 <= cy0) cy1 = cy0 + 1;
+        if (cy1 > chroma_h) cy1 = chroma_h;
+
+        for (int dx = 0; dx < target_w; ++dx) {
+            int sx0 = (int)((long long)dx * source_w / target_w);
+            int sx1 = (int)((long long)(dx + 1) * source_w / target_w);
+            int cx0, cx1;
+            unsigned int yy, uu, vv;
+            int ytmp, r, g, b;
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            cx0 = sx0 >> 1;
+            cx1 = (sx1 + 1) >> 1;
+            if (cx1 <= cx0) cx1 = cx0 + 1;
+            if (cx1 > chroma_w) cx1 = chroma_w;
+
+            yy = image_plane_box_average(plane_y, luma_stride, sx0, sy0, sx1, sy1);
+            uu = image_plane_box_average(plane_u, chroma_stride, cx0, cy0, cx1, cy1);
+            vv = image_plane_box_average(plane_v, chroma_stride, cx0, cy0, cx1, cy1);
+
+            /* Same BT.601 integer transform used by tiny-webp's RGBA path. */
+            ytmp = (298 * (int)yy) >> 8;
+            r = ytmp + ((409 * (int)vv) >> 8) - 223;
+            g = ytmp - ((100 * (int)uu) >> 8) - ((208 * (int)vv) >> 8) + 135;
+            b = ytmp + ((516 * (int)uu) >> 8) - 277;
+            output[(size_t)dy * (size_t)target_w + (size_t)dx] =
+                image_pack_pixel(image_clamp_u8(r), image_clamp_u8(g),
+                                 image_clamp_u8(b), 255U);
+        }
+    }
+
+    if (pixels) *pixels = output;
+    else free(output);
+    if (outw) *outw = target_w;
+    if (outh) *outh = target_h;
+    return 1;
+}
+
+/* Alpha-bearing thumbnail WebP stays on the RGBA path, but still avoids the
+ * wide Lanczos kernel. Average premultiplied colour so transparent edge pixels
+ * do not create colour fringes. */
+static int image_webp_rgba_box_thumbnail(unsigned char *rgba,
+                                         int source_w, int source_h,
+                                         uint32_t **pixels, int *outw, int *outh,
+                                         int max_w, int max_h) {
+    int target_w = 0, target_h = 0;
+    uint32_t *output;
+    image_target_size(source_w, source_h, max_w, max_h, &target_w, &target_h);
+    output = (uint32_t *)malloc((size_t)target_w * (size_t)target_h * sizeof(uint32_t));
+    if (!output) {
+        image_set_error("WebP RGBA thumbnail allocation failed: %dx%d", target_w, target_h);
+        return 0;
+    }
+    for (int dy = 0; dy < target_h; ++dy) {
+        int sy0 = (int)((long long)dy * source_h / target_h);
+        int sy1 = (int)((long long)(dy + 1) * source_h / target_h);
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        for (int dx = 0; dx < target_w; ++dx) {
+            int sx0 = (int)((long long)dx * source_w / target_w);
+            int sx1 = (int)((long long)(dx + 1) * source_w / target_w);
+            uint64_t sum_r = 0, sum_g = 0, sum_b = 0, sum_a = 0;
+            unsigned int count;
+            unsigned int a, r, g, b;
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            for (int sy = sy0; sy < sy1; ++sy) {
+                const unsigned char *row = rgba + ((size_t)sy * (size_t)source_w + (size_t)sx0) * 4U;
+                for (int sx = sx0; sx < sx1; ++sx, row += 4) {
+                    unsigned int pr = row[0], pg = row[1], pb = row[2], pa = row[3];
+                    sum_r += pr * pa;
+                    sum_g += pg * pa;
+                    sum_b += pb * pa;
+                    sum_a += pa;
+                }
+            }
+            count = (unsigned int)((sx1 - sx0) * (sy1 - sy0));
+            a = (unsigned int)((sum_a + count / 2U) / count);
+            if (sum_a) {
+                r = (unsigned int)((sum_r * 255U + sum_a / 2U) / sum_a);
+                g = (unsigned int)((sum_g * 255U + sum_a / 2U) / sum_a);
+                b = (unsigned int)((sum_b * 255U + sum_a / 2U) / sum_a);
+            } else {
+                r = g = b = 0U;
+            }
+            if (r > 255U) r = 255U;
+            if (g > 255U) g = 255U;
+            if (b > 255U) b = 255U;
+            output[(size_t)dy * (size_t)target_w + (size_t)dx] =
+                image_pack_pixel(r, g, b, a);
+        }
+    }
+    if (pixels) *pixels = output;
+    else free(output);
+    if (outw) *outw = target_w;
+    if (outh) *outh = target_h;
+    return 1;
+}
+
 static int load_webp_mem(const unsigned char *data, size_t len,
                          uint32_t **pixels, int *outw, int *outh,
                          int max_w, int max_h) {
     int w = 0, h = 0, lossless = 0, alpha = 0;
-    unsigned char *rgba;
-    ImageSink *sink;
+    unsigned char *decoded = NULL;
+    unsigned int info_t0, codec_t0, resize_t0;
+    unsigned int info_ms, codec_ms, resize_ms = 0;
+    int thumbnail = (max_w > 0 && max_h > 0 && max_w <= 96 && max_h <= 96);
+    int flags = 0;
+
     if (len < 16 || memcmp(data, "RIFF", 4) != 0 || memcmp(data + 8, "WEBP", 4) != 0) return 0;
+    info_t0 = nh_ms();
     if (!twp_get_info_from_memory((void *)data, (int)len, &w, &h, &lossless, &alpha)) {
         image_set_error("WebP header/info parse failed");
         return 0;
     }
+    info_ms = nh_ms() - info_t0;
     if (lossless) {
         image_set_error("WebP is lossless and this decoder path rejects lossless input");
         return 0;
@@ -646,52 +1038,111 @@ static int load_webp_mem(const unsigned char *data, size_t len,
         image_set_error("WebP dimensions rejected: %dx%d", w, h);
         return 0;
     }
-    rgba = twp_read_from_memory((void *)data, (int)len, &w, &h, twp_FORMAT_RGBA, 0);
-    if (!rgba) {
-        image_set_error("WebP pixel decode failed");
+
+    /* Loop filtering is expensive and is not visually useful at 96px gallery
+     * thumbnail size. It remains enabled for full-resolution reader images. */
+    if (thumbnail) flags = twp_FLAG_SKIP_LOOP_FILTER;
+
+    codec_t0 = nh_ms();
+    if (thumbnail && !alpha) {
+        int decoded_w = w, decoded_h = h;
+        decoded = twp_read_from_memory((void *)data, (int)len,
+                                       &decoded_w, &decoded_h,
+                                       twp_FORMAT_YUV, flags);
+        codec_ms = nh_ms() - codec_t0;
+        if (!decoded) {
+            image_set_error("WebP YUV thumbnail decode failed");
+            return 0;
+        }
+        resize_t0 = nh_ms();
+        if (!image_webp_yuv_thumbnail(decoded, decoded_w, decoded_h,
+                                      pixels, outw, outh, max_w, max_h)) {
+            free(decoded);
+            return 0;
+        }
+        resize_ms = nh_ms() - resize_t0;
+        nh_diag("WEBP stages info=%ums codec=%ums resize=%ums src=%dx%d out=%dx%d path=YUV-box loop-filter=off",
+                info_ms, codec_ms, resize_ms, decoded_w, decoded_h,
+                outw ? *outw : 0, outh ? *outh : 0);
+        free(decoded);
+        g_image_error[0] = 0;
+        return 1;
+    }
+
+    decoded = twp_read_from_memory((void *)data, (int)len,
+                                   &w, &h, twp_FORMAT_RGBA, flags);
+    codec_ms = nh_ms() - codec_t0;
+    if (!decoded) {
+        image_set_error("WebP RGBA pixel decode failed");
         return 0;
     }
 
-    /* A full-size WebP already arrives as one RGBA allocation from tiny_webp.
-     * Do not allocate a second, equally large ImageSink output buffer just to
-     * copy it. Convert RGBA bytes in place to the app's AABBGGRR pixel words.
-     * This is especially important on PSP: a 1280x1829 page otherwise needs
-     * about 17.9 MiB for two simultaneous 32-bit image buffers. */
+    if (thumbnail) {
+        resize_t0 = nh_ms();
+        if (!image_webp_rgba_box_thumbnail(decoded, w, h,
+                                           pixels, outw, outh, max_w, max_h)) {
+            free(decoded);
+            return 0;
+        }
+        resize_ms = nh_ms() - resize_t0;
+        free(decoded);
+        nh_diag("WEBP stages info=%ums codec=%ums resize=%ums src=%dx%d out=%dx%d path=RGBA-box loop-filter=off",
+                info_ms, codec_ms, resize_ms, w, h,
+                outw ? *outw : 0, outh ? *outh : 0);
+        g_image_error[0] = 0;
+        return 1;
+    }
+
+    /* Full-resolution WebP keeps the original quality-oriented output path.
+     * When no scale is requested, convert the RGBA buffer in place to avoid
+     * allocating a second full-size image. */
     {
         int target_w, target_h;
         image_target_size(w, h, max_w, max_h, &target_w, &target_h);
         if (target_w == w && target_h == h) {
-            uint32_t *out = (uint32_t *)rgba;
-            image_webp_rgba_to_native_inplace(rgba, (size_t)w * (size_t)h);
+            uint32_t *out = (uint32_t *)decoded;
+            image_webp_rgba_to_native_inplace(decoded, (size_t)w * (size_t)h);
             if (pixels) *pixels = out;
             else free(out);
             if (outw) *outw = w;
             if (outh) *outh = h;
             g_image_error[0] = 0;
+            nh_diag("WEBP stages info=%ums codec=%ums resize=0ms src=%dx%d out=%dx%d path=RGBA-native",
+                    info_ms, codec_ms, w, h, w, h);
             return 1;
         }
     }
 
-    sink = (ImageSink *)calloc(1, sizeof(ImageSink));
-    if (!sink) {
-        free(rgba);
-        image_set_error("WebP downscale state allocation failed");
-        return 0;
-    }
-    if (!image_sink_init(sink, w, h, max_w, max_h)) {
-        free(rgba);
-        free(sink);
-        return 0;
-    }
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            unsigned char *q = rgba + ((size_t)y * (size_t)w + (size_t)x) * 4U;
-            image_sink_put(sink, x, y, q[0], q[1], q[2], q[3]);
+    {
+        ImageSink *sink = (ImageSink *)calloc(1, sizeof(ImageSink));
+        if (!sink) {
+            free(decoded);
+            image_set_error("WebP downscale state allocation failed");
+            return 0;
         }
+        resize_t0 = nh_ms();
+        if (!image_sink_init(sink, w, h, max_w, max_h)) {
+            free(decoded);
+            free(sink);
+            return 0;
+        }
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                unsigned char *q = decoded + ((size_t)y * (size_t)w + (size_t)x) * 4U;
+                image_sink_put(sink, x, y, q[0], q[1], q[2], q[3]);
+            }
+        }
+        free(decoded);
+        if (!image_sink_finish(sink, pixels, outw, outh)) {
+            free(sink);
+            return 0;
+        }
+        resize_ms = nh_ms() - resize_t0;
+        free(sink);
+        nh_diag("WEBP stages info=%ums codec=%ums resize=%ums src=%dx%d out=%dx%d path=RGBA-Lanczos loop-filter=on",
+                info_ms, codec_ms, resize_ms, w, h,
+                outw ? *outw : 0, outh ? *outh : 0);
     }
-    free(rgba);
-    image_sink_finish(sink, pixels, outw, outh);
-    free(sink);
     g_image_error[0] = 0;
     return 1;
 }
@@ -736,14 +1187,22 @@ static int image_load_memory_impl(const unsigned char *data, size_t len,
         return 0;
     }
     if (len >= 2 && data[0] == 0xFF && data[1] == 0xD8) {
+        if (max_w > 0 && max_h > 0 && max_w <= 128 && max_h <= 128) {
+            int me_result = load_psp_jpeg_420_thumb(data, len, pixels, w, h, max_w, max_h);
+            if (me_result > 0) return 1;
+            if (me_result < 0) return 0;
+        }
+        image_report_activity("Decoding JPEG (CPU)");
         image_set_error("JPEG decoder failed");
         return load_jpeg_mem(data, len, pixels, w, h, max_w, max_h);
     }
     if (len >= 8 && !png_sig_cmp(data, 0, 8)) {
+        image_report_activity("Decoding PNG");
         image_set_error("PNG decoder failed");
         return load_png_mem(data, len, pixels, w, h, max_w, max_h);
     }
     if (len >= 16 && memcmp(data, "RIFF", 4) == 0 && memcmp(data + 8, "WEBP", 4) == 0) {
+        image_report_activity("Decoding WebP");
         image_set_error("WebP decoder failed");
         return load_webp_mem(data, len, pixels, w, h, max_w, max_h);
     }
@@ -760,16 +1219,27 @@ int image_load_memory(const unsigned char *data, size_t len,
                       int max_w, int max_h) {
     unsigned int t0 = nh_ms();
     int ok;
-    nh_diag("DECODE start type=%s bytes=%lu max=%dx%d",
-            image_detect_type(data, len), (unsigned long)len, max_w, max_h);
+    int batch_clock = g_image_batch_scope;
+    int owns_clock = !batch_clock;
+    ImageClockBoost clock;
+    memset(&clock, 0, sizeof(clock));
+    if (owns_clock) image_clock_boost_begin(&clock);
+    nh_diag("DECODE start type=%s bytes=%lu max=%dx%d cpu=%d bus=%d clock-scope=%s",
+            image_detect_type(data, len), (unsigned long)len, max_w, max_h,
+            scePowerGetCpuClockFrequency(), scePowerGetBusClockFrequency(),
+            batch_clock ? "batch" : "single");
     memprof_mark("image-decode-enter");
     ok = image_load_memory_impl(data, len, pixels, w, h, max_w, max_h);
+    if (owns_clock) image_clock_boost_end(&clock);
     if (ok) {
-        nh_diag("DECODE ok in %ums -> %dx%d (%lu KB of pixels)", nh_ms() - t0,
-                w ? *w : 0, h ? *h : 0,
-                (unsigned long)((w && h) ? ((size_t)*w * (size_t)*h * 4 / 1024) : 0));
+        nh_diag("DECODE ok in %ums -> %dx%d (%lu KB of pixels) exit-clock=%d/%d",
+                nh_ms() - t0, w ? *w : 0, h ? *h : 0,
+                (unsigned long)((w && h) ? ((size_t)*w * (size_t)*h * 4 / 1024) : 0),
+                scePowerGetCpuClockFrequency(), scePowerGetBusClockFrequency());
     } else {
-        nh_diag("DECODE FAILED in %ums: %s", nh_ms() - t0, image_last_error());
+        nh_diag("DECODE FAILED in %ums: %s exit-clock=%d/%d", nh_ms() - t0,
+                image_last_error(), scePowerGetCpuClockFrequency(),
+                scePowerGetBusClockFrequency());
     }
     nh_diag_mem("after-decode");
     memprof_mark(ok ? "image-decode-success" : "image-decode-failed");

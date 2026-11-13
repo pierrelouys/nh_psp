@@ -178,7 +178,7 @@ static int test_latest(void) {
         ui_wait_exit();
         return 0;
     }
-    ui_home(g, n, 0, 1, "LATEST GALLERIES");
+    ui_home(g, n, 0, 0, "LATEST GALLERIES");
     ui_message("LATEST API", "PASS\n\nLatest galleries and thumbnails were retrieved.\n\nTriangle = back");
     ui_wait_exit();
     return 1;

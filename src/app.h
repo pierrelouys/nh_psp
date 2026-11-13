@@ -11,6 +11,7 @@
 #include <pspsdk.h>
 #include <sys/select.h>
 #include <psputility.h>
+#include <psputility_osk.h>
 #include <psputility_netparam.h>
 #include <pspiofilemgr.h>
 #include <curl/curl.h>
@@ -72,7 +73,10 @@ void ui_loading_tick(const LoadInfo *li);
 void ui_loading_note(const char *text);   /* activity text only (e.g. while decoding) */
 void http_set_activity(const char *what);   /* shown in the bar while a transfer runs */
 int ui_error_choice(const char *message);
+/* Network failure menu: 0 back, 1 retry request, 2 reconnect Wi-Fi. */
+int ui_network_error_choice(const char *message);
 int ui_main_menu(void);
+/* page is zero-based; 0 is the first page and hides the page badge. */
 void ui_home(const Gallery *g, int count, int selected, int page, const char *title);
 /* On-screen keyboard. buf holds the initial text and receives the result. Returns 1 on OK, 0 on cancel. */
 int ui_text_input(const char *title, char *buf, size_t cap);
@@ -105,8 +109,11 @@ int font_width(int scale, const char *s);
 
 int image_load_fit(const char *path, uint32_t **pixels, int *w, int *h);
 int image_load_memory(const unsigned char *data, size_t len, uint32_t **pixels, int *w, int *h, int max_w, int max_h);
+void image_decode_batch_begin(void);
+void image_decode_batch_end(void);
 const char *image_detect_type(const unsigned char *data, size_t len);
 const char *image_last_error(void);
+void image_shutdown(void);
 void image_free(uint32_t *pixels);
 
 typedef struct {
@@ -162,7 +169,10 @@ void nh_free_galleries(Gallery *g, int count);
 typedef struct { int id; char name[NET_NAME_MAX]; } NetProfile;
 int net_start(void);                                   /* load modules + init stack */
 int net_list_profiles(NetProfile *out, int max);       /* saved connections, 1-based ids */
-int net_connect_profile(int id);                       /* 1 on success */
+int net_connect_profile(int id);
+int net_reconnect_last_profile(void);                       /* 1 on success */
+/* Request failure menu: returns 1 to retry (after reconnect if selected), 0 to go back. */
+int net_request_failure_choice(const char *message);
 extern void (*net_progress_cb)(int state, long secs);  /* called ~10x/s while connecting */
 void net_stop(void);
 int net_signal_percent(void);                          /* 0-100, or -1 if unknown; cached ~1 s */
@@ -181,10 +191,16 @@ int settings_force_fallback(void);
 int settings_logging(void);
 int settings_show_free_memory(void);
 int settings_tate_mode(void);
+int settings_load_thumbnails(void);
+int settings_search_input(void);
+int settings_reader_scroll_speed(void);
 void settings_set_force_fallback(int on);
 void settings_set_logging(int on);
 void settings_set_show_free_memory(int on);
 void settings_set_tate_mode(int on);
+void settings_set_load_thumbnails(int on);
+void settings_set_search_input(int mode);
+void settings_set_reader_scroll_speed(int speed);
 const char *settings_host(int i);          /* i: 0 nhentai.net, 1 i., 2 t. */
 const char *settings_ip(int i);
 const char *settings_default_ip(int i);
@@ -201,7 +217,14 @@ void nh_diag_mem(const char *tag);
 void nh_diag_begin(void);   /* asks before removing; returns 1 if now a favorite */
 
 int reader_run(const Gallery *g);
+
+/* search_history.c */
+#define SEARCH_HISTORY_MAX 12
+int search_history_count(void);
+const char *search_history_get(int index);
+void search_history_add(const char *query);
+void search_history_clear(void);
 int diagnostics_run(void);
 
 extern const unsigned char nh_ca_bundle[];
-extern const size_t nh_ca_bundle_len;
+extern const unsigned int nh_ca_bundle_len;

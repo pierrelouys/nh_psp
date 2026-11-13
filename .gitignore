@@ -13,3 +13,6 @@ third_party/tiny-webp-src/
 dist/
 
 *.d
+
+# per-device user query history
+search_history.txt

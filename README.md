@@ -22,9 +22,9 @@ With Logging on, `diag.log` (next to the app, rewritten each run) is a timeline:
 
 For every page the app reads the image type from the gallery API: `images.pages[].t` when present, or the extension of `pages[].path` in responses that expose the page list at the top level. The requested extension is tried first. If that request fails, the app falls back to JPG and then WebP. Fallbacks are intentionally retained.
 
-The reader initially displays the page thumbnail. Press **Square** to request the full-size page. When the full-size image is successfully decoded and is larger than the thumbnail, it immediately replaces the thumbnail and enters **100% zoom**.
+The reader initially displays the page thumbnail, automatically scaled to fit the active screen orientation. Press **Cross** to request the full-size page. When the full-size image is successfully decoded and is larger than the thumbnail, it replaces the thumbnail and is also fitted to the screen. The displayed percentage is relative to the source image: **100%** means native 1:1 pixels, while the fit percentage varies with the image dimensions and Tate mode.
 
-**L** previous page, **R** next page, **X** zoom in, **Circle** zoom out, **Square** load full-size, **Triangle** back.
+**L/R** previous/next page, **Cross** load full-size, hold **Square** with **UP/DOWN** to zoom (use LEFT/RIGHT in Tate mode), D-pad/analog to pan, **Triangle** back.
 
 ## Build
 

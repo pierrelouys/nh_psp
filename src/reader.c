@@ -70,23 +70,71 @@ static void reader_outline_rect(int x,int y,int w,int h,uint32_t color){
     ui_fill_rect(x,y,1,h,color);ui_fill_rect(x+w-1,y,1,h,color);
 }
 
+/* Zoom is expressed against the decoded source pixels: 100% is exactly
+ * one source pixel per screen pixel (1:1), independent of viewport size. */
+#define READER_MAX_ZOOM_PERCENT 27200
 
-static void draw_reader(const uint32_t *pix,int iw,int ih,int page,int total,int zoom,int panx,int pany,int full,int diagnostics,int fast_pan,int tate_mode){
+static int reader_fit_zoom_percent(int iw,int ih,int view_w,int view_h){
+    long zx,zy,z;
+    if(iw<=0||ih<=0||view_w<=0||view_h<=0)return 100;
+    zx=(long)view_w*100L/iw;
+    zy=(long)view_h*100L/ih;
+    z=zx<zy?zx:zy;
+    /* Fit is allowed to enlarge small source images as well as reduce large
+     * ones. The percentage is always relative to the decoded source pixels;
+     * 100% remains native 1:1. */
+    if(z<1)z=1;
+    if(z>READER_MAX_ZOOM_PERCENT)z=READER_MAX_ZOOM_PERCENT;
+    return (int)z;
+}
+
+static void reader_toggle_tate_mode(int *tate_mode,int iw,int ih,
+                                    int *zoom_pct,int *panx,int *pany,
+                                    int *pan_active,int fit_to_screen){
+    int view_w,view_h;
+    *tate_mode=!*tate_mode;
+    settings_set_tate_mode(*tate_mode);
+    ui_bitmap_scale_cache_invalidate();
+    if(!fit_to_screen)return;
+    view_w=*tate_mode?SCREEN_H:SCREEN_W;
+    view_h=*tate_mode?SCREEN_W:SCREEN_H;
+    *zoom_pct=reader_fit_zoom_percent(iw,ih,view_w,view_h);
+    *panx=*pany=0;
+    *pan_active=0;
+}
+
+static void reader_scaled_dimensions(int iw,int ih,int view_w,int view_h,
+                                     int zoom_pct,int *out_w,int *out_h){
+    (void)view_w;
+    (void)view_h;
+    if(iw<=0||ih<=0){*out_w=1;*out_h=1;return;}
+    if(zoom_pct<1)zoom_pct=1;
+    *out_w=(int)((long)iw*zoom_pct/100);
+    *out_h=(int)((long)ih*zoom_pct/100);
+    if(*out_w<1)*out_w=1;
+    if(*out_h<1)*out_h=1;
+}
+
+static int g_reader_panx, g_reader_pany;
+
+static void draw_reader(const uint32_t *pix,int iw,int ih,int page,int total,int zoom_pct,
+                        int full,int fast_pan,int tate_mode,int menu_open,int menu_sel){
     int view_w=tate_mode?SCREEN_H:SCREEN_W;
     int view_h=tate_mode?SCREEN_W:SCREEN_H;
     int dw=iw,dh=ih;
     ui_clear(0xFF000000);
-    if(zoom==0){
-        if((long)dw*view_h>(long)dh*view_w){dw=view_w;dh=(int)((long)ih*dw/iw);}
-        else if(dh>view_h){dh=view_h;dw=(int)((long)iw*dh/ih);}
-    }else{static const int pct[]={50,65,80,100};int p=pct[zoom-1];dw=(int)((long)iw*p/100);dh=(int)((long)ih*p/100);}
-    if(dw<1)dw=1;
-    if(dh<1)dh=1;
+    reader_scaled_dimensions(iw,ih,view_w,view_h,zoom_pct,&dw,&dh);
+    if(dw<1)dw=1;if(dh<1)dh=1;
     {
         int crop_w=(dw>view_w)?(int)((long)iw*view_w/dw):iw;
         int crop_h=(dh>view_h)?(int)((long)ih*view_h/dh):ih;
         int cx=(iw-crop_w)/2,cy=(ih-crop_h)/2;
-        int crop_x=(dw>view_w)?cx+panx:0,crop_y=(dh>view_h)?cy+pany:0;
+        int panx=0,pany=0;
+        /* The active viewport is centered; pan offsets are applied by the
+         * reader after drawing through the separate global viewport state. */
+        (void)panx;(void)pany;
+        int crop_x=(dw>view_w)?cx+g_reader_panx:0;
+        int crop_y=(dh>view_h)?cy+g_reader_pany:0;
         int dx=(dw<view_w)?(view_w-dw)/2:0,dy=(dh<view_h)?(view_h-dh)/2:0;
         if(crop_x<0)crop_x=0;if(crop_y<0)crop_y=0;
         if(crop_x+crop_w>iw)crop_x=iw-crop_w;
@@ -102,33 +150,43 @@ static void draw_reader(const uint32_t *pix,int iw,int ih,int page,int total,int
                                 dw>view_w?view_w:dw,dh>view_h?view_h:dh);
         }
     }
-    /* The status chrome stays in landscape mode; Tate mode reserves the
-     * rotated viewport for the manga page itself. Button behavior is unchanged. */
-    if(!tate_mode){
+    /* Reader labels use a translucent backing so they remain legible over
+     * manga artwork without introducing an opaque toolbar. */
+    {
         char b[96];
-        int pill_x=6;
         snprintf(b,sizeof(b),"%d/%d %s",page+1,total,full?"FULL":"THUMB");
-        font_draw_box(pill_x,4,font_width(1,b),1,b,UI_COLOR_ALT,0);
-        pill_x+=font_width(1,b)+8;
-        if(zoom>0){
-            snprintf(b,sizeof(b),"%d%%",(int[]){50,65,80,100}[zoom-1]);
-            font_draw_box(pill_x,4,font_width(1,b),1,b,UI_COLOR_FG,0);
-        }
-        if(diagnostics){
-            char d[112];
-            uint32_t free_bytes = 0;
-            int text_w,panel_w,panel_x=6,panel_y=SCREEN_H-14;
-            if (ui_free_memory_get(&free_bytes))
-                snprintf(d,sizeof(d),"FREE %.2f MiB   DL %.1f KB/s",
-                         (double)free_bytes/(1024.0*1024.0),http_current_download_kbps());
-            else
-                snprintf(d,sizeof(d),"FREE --   DL %.1f KB/s",http_current_download_kbps());
-            text_w=font_width(1,d);
-            if(text_w>SCREEN_W-28)text_w=SCREEN_W-28;
-            panel_w=text_w+16;
-            ui_fill_rect_alpha(0,panel_y-3,SCREEN_W,18,0xA8000000);
-            font_draw_box(panel_x,panel_y,panel_w,1,d,UI_COLOR_ALT,0);
-        }
+        int textw=font_width(1,b),x=6;
+        if(textw>180)textw=180;
+        ui_fill_rect_alpha(2,1,textw+10,17,0x98000000);
+        font_draw_box(x,4,textw,1,b,UI_COLOR_ALT,0);
+        snprintf(b,sizeof(b),"%d%%",zoom_pct);
+        textw=font_width(1,b);
+        ui_fill_rect_alpha(2,20,textw+10,16,0x98000000);
+        font_draw_box(6,22,textw,1,b,UI_COLOR_FG,0);
+    }
+    if(menu_open){
+        int x=42,y=25,w=396,h=190;
+        int speed=settings_reader_scroll_speed();
+        char b[80];
+        ui_fill_rect_alpha(x,y,w,h,0xB8000000);
+        ui_fill_rect(x,y,w,1,UI_COLOR_LINE);ui_fill_rect(x,y+h-1,w,1,UI_COLOR_LINE);
+        ui_fill_rect(x,y,1,h,UI_COLOR_LINE);ui_fill_rect(x+w-1,y,1,h,UI_COLOR_LINE);
+        font_draw(56,34,1,"VIEWER OPTIONS",UI_COLOR_ALT);
+        if(menu_sel==0)ui_fill_rect_alpha(50,50,380,20,0xC0506070);
+        snprintf(b,sizeof(b),"Tate mode: %s",tate_mode?"ON":"OFF");
+        font_draw(60,54,1,b,menu_sel==0?UI_COLOR_ACCENT:UI_COLOR_FG);
+        if(menu_sel==1)ui_fill_rect_alpha(50,73,380,33,0xC0506070);
+        font_draw(60,78,1,"Scroll speed",menu_sel==1?UI_COLOR_ACCENT:UI_COLOR_FG);
+        ui_fill_rect(194,82,150,7,UI_COLOR_LINE);
+        ui_fill_rect(194,82,(speed-1)*150/9,7,UI_COLOR_ACCENT);
+        reader_outline_rect(194,82,150,7,UI_COLOR_ALT);
+        snprintf(b,sizeof(b),"%d/10",speed);font_draw(354,78,1,b,UI_COLOR_FG);
+        ui_fill_rect(56,108,368,1,UI_COLOR_LINE);
+        font_draw(60,115,1,"CONTROLS",UI_COLOR_ALT);
+        font_draw(60,130,1,"D-pad / analog: Pan image",UI_COLOR_FG);
+        font_draw(60,144,1,tate_mode?"SQUARE + LEFT/RIGHT: Zoom":"SQUARE + UP/DOWN: Zoom",UI_COLOR_FG);
+        font_draw(60,158,1,"CROSS: Load full-size (close menu first)",UI_COLOR_FG);
+        font_draw(60,172,1,"TRIANGLE / SELECT: Close menu",UI_COLOR_FG);
     }
     ui_present();
 }
@@ -251,16 +309,58 @@ static void draw_gallery_detail(int id,const GalleryInfo *info,const uint32_t *c
     ui_present();
 }
 
-static int gallery_detail_run(int id,GalleryInfo *out_info){
-    GalleryInfo info;ui_message("NHPSP","Loading gallery...");if(!nh_fetch_gallery(id,&info)){char msg[320];snprintf(msg,sizeof(msg),"Could not load gallery %d.\n%s\n\nDetails: errors.log",id,nh_last_error());ui_message("Gallery error",msg);ui_wait_exit();return 0;}
-    unsigned char *cover_data=NULL;size_t cover_len=0;uint32_t *cover=NULL;int cw=0,ch=0;
-    ui_message("NHPSP","Loading cover...");
-    if(nh_download_cover_memory(&info,&cover_data,&cover_len)){image_load_memory(cover_data,cover_len,&cover,&cw,&ch,260,230);free(cover_data);}
+static int reader_retry_choice(const char *what,int gallery,int page){
+    char msg[320];
+    if(page>=0)snprintf(msg,sizeof(msg),"%s\nGallery %d, page %d\n\n%s\n\nDetails: errors.log",what,gallery,page+1,nh_last_error());
+    else snprintf(msg,sizeof(msg),"%s\nGallery %d\n\n%s\n\nDetails: errors.log",what,gallery,nh_last_error());
+    return net_request_failure_choice(msg);
+}
+
+static int gallery_detail_run(const Gallery *gallery,GalleryInfo *out_info){
+    GalleryInfo info;
+    int id=gallery?gallery->id:0;
+    if(!gallery || id<=0)return 0;
+    for(;;){
+        ui_message("NHPSP","Loading gallery...");
+        if(nh_fetch_gallery(id,&info))break;
+        int choice=reader_retry_choice("Could not load gallery metadata.",id,-1);
+        if(choice==0)return 0;
+    }
+    unsigned char *cover_data=NULL;size_t cover_len=0;
+    uint32_t *owned_cover=NULL;
+    const uint32_t *cover=NULL;
+    int cw=0,ch=0;
+    /* The list and detail screens show the same gallery-cover artwork. Keep
+     * using the Gallery-owned decoded bitmap while reader_run is active
+     * instead of downloading and decoding cover.<ext> a second time. The
+     * caller keeps the Gallery alive until reader_run returns. */
+    if(settings_load_thumbnails()){
+        if(gallery->thumb_pixels && gallery->thumb_w>0 && gallery->thumb_h>0){
+            cover=gallery->thumb_pixels;
+            cw=gallery->thumb_w;
+            ch=gallery->thumb_h;
+            nh_diag("COVER gallery=%d reused decoded list thumbnail %dx%d; skipped cover download/decode",
+                    id,cw,ch);
+        }else{
+            /* A detail cover remains available for entries without a loaded
+             * list bitmap (for example, thumbnails disabled or unavailable). */
+            for(;;){
+                ui_message("NHPSP","Loading cover...");
+                if(nh_download_cover_memory(&info,&cover_data,&cover_len)){
+                    if(image_load_memory(cover_data,cover_len,&owned_cover,&cw,&ch,260,230))
+                        cover=owned_cover;
+                    free(cover_data);cover_data=NULL;break;
+                }
+                int choice=reader_retry_choice("Gallery cover could not be downloaded.",id,-1);
+                if(choice==0)break; /* continue to the detail page without its cover */
+            }
+        }
+    }
     ui_wait_buttons_released();
     for(;;){
         draw_gallery_detail(id,&info,cover,cw,ch);uint32_t pressed=0,held=0;int ax=0,ay=0;ui_read_input(&pressed,&held,&ax,&ay);(void)held;(void)ax;(void)ay;
-        if(pressed&PSP_CTRL_TRIANGLE){image_free(cover);return 0;}
-        if(pressed&PSP_CTRL_CROSS){image_free(cover);if(out_info)*out_info=info;return 1;}
+        if(pressed&PSP_CTRL_TRIANGLE){image_free(owned_cover);return 0;}
+        if(pressed&PSP_CTRL_CROSS){image_free(owned_cover);if(out_info)*out_info=info;return 1;}
         if(pressed&PSP_CTRL_SQUARE)fav_toggle_confirm(id);
     }
 }
@@ -268,35 +368,85 @@ static int gallery_detail_run(int id,GalleryInfo *out_info){
 int reader_run(const Gallery *g){
     if(!g)return 0;
     GalleryInfo info;
-    if(!gallery_detail_run(g->id,&info))return 0;
-    int page=0,zoom=0,panx=0,pany=0,full=0,diagnostics=0,pan_active=0;
+    if(!gallery_detail_run(g,&info))return 0;
+    int page=0,zoom_pct=100,panx=0,pany=0,full=0,pan_active=0,menu_open=0,menu_sel=0;
+    int fit_to_screen=1;
+    int menu_slider_repeat=0;
     int tate_mode=settings_tate_mode();ui_wait_buttons_released();
     for(;;){
         uint32_t *pix=NULL;int iw=0,ih=0;
-        ui_message(info.title[0]?info.title:"Gallery","Loading thumbnail...");
-        if(!load_decoded_page_thumb(&info,page,&pix,&iw,&ih)){
-            char msg[300];snprintf(msg,sizeof(msg),"Page %d/%d thumbnail failed.\n%s\n\nDetails: errors.log",page+1,info.num_pages,nh_last_error());ui_message("Image error",msg);ui_wait_exit();page_cache_clear();return 0;
+        for(;;){
+            ui_message(info.title[0]?info.title:"Gallery","Loading page preview...");
+            if(load_decoded_page_thumb(&info,page,&pix,&iw,&ih)){
+                int vw=tate_mode?SCREEN_H:SCREEN_W;
+                int vh=tate_mode?SCREEN_W:SCREEN_H;
+                zoom_pct=reader_fit_zoom_percent(iw,ih,vw,vh);
+                fit_to_screen=1;
+                panx=pany=0;pan_active=0;
+                break;
+            }
+            char what[112];snprintf(what,sizeof(what),"Page %d/%d preview could not be loaded.",page+1,info.num_pages);
+            int choice=reader_retry_choice(what,g->id,page);
+            if(choice==0){page_cache_clear();return 0;}
         }
         for(;;){
-            draw_reader(pix,iw,ih,page,info.num_pages,zoom,panx,pany,full,diagnostics,pan_active,tate_mode);
+            g_reader_panx=panx;g_reader_pany=pany;
+            draw_reader(pix,iw,ih,page,info.num_pages,zoom_pct,full,pan_active,tate_mode,menu_open,menu_sel);
             uint32_t pressed=0,held=0;int ax=0,ay=0;ui_read_input(&pressed,&held,&ax,&ay);
-            if(pressed&PSP_CTRL_TRIANGLE){if(full)image_free(pix);page_cache_clear();return 0;}
-            if(pressed&PSP_CTRL_SELECT){diagnostics=!diagnostics;continue;}
-            if(pressed&PSP_CTRL_LTRIGGER){if(page>0){if(full)image_free(pix);page--;zoom=0;panx=pany=0;full=0;pan_active=0;break;}}
-            if(pressed&PSP_CTRL_RTRIGGER){if(page+1<info.num_pages){if(full)image_free(pix);page++;zoom=0;panx=pany=0;full=0;pan_active=0;break;}}
-            if(pressed&PSP_CTRL_SQUARE){
+            if((pressed&PSP_CTRL_TRIANGLE) && !menu_open){if(full)image_free(pix);page_cache_clear();return 0;}
+            if(pressed&PSP_CTRL_SELECT){menu_open=!menu_open;ui_wait_buttons_released();continue;}
+            if(menu_open){
+                if(menu_slider_repeat>0) --menu_slider_repeat;
+                if(pressed&PSP_CTRL_TRIANGLE){menu_open=0;ui_wait_buttons_released();continue;}
+                if(pressed&PSP_CTRL_UP){if(menu_sel>0)menu_sel--;}
+                else if(pressed&PSP_CTRL_DOWN){if(menu_sel<1)menu_sel++;}
+                else if(pressed&PSP_CTRL_LEFT){
+                    if(menu_sel==1)settings_set_reader_scroll_speed(settings_reader_scroll_speed()-1);
+                    else reader_toggle_tate_mode(&tate_mode,iw,ih,&zoom_pct,&panx,&pany,&pan_active,fit_to_screen);
+                }
+                else if(pressed&PSP_CTRL_RIGHT){
+                    if(menu_sel==1)settings_set_reader_scroll_speed(settings_reader_scroll_speed()+1);
+                    else reader_toggle_tate_mode(&tate_mode,iw,ih,&zoom_pct,&panx,&pany,&pan_active,fit_to_screen);
+                }
+                else if(pressed&PSP_CTRL_CROSS){
+                    if(menu_sel==0)reader_toggle_tate_mode(&tate_mode,iw,ih,&zoom_pct,&panx,&pany,&pan_active,fit_to_screen);
+                    else settings_set_reader_scroll_speed(settings_reader_scroll_speed()+1);
+                }
+                else if(menu_sel==1 && (ax>48 || ax<-48) && menu_slider_repeat==0){
+                    settings_set_reader_scroll_speed(settings_reader_scroll_speed()+(ax>0?1:-1));
+                    menu_slider_repeat=6;
+                }
+                else if(ax<24 && ax>-24){menu_slider_repeat=0;}
+                continue;
+            }
+            if(pressed&PSP_CTRL_CROSS){
                 if(!full){
-                    nh_log_page_step(&info,page,"full-ui-request","Square pressed; beginning full-size load");
+                    nh_log_page_step(&info,page,"full-ui-request","Cross pressed; beginning full-size load");
                     page_cache_detach(info.media_id,page); /* keep displayed thumbnail alive while freeing its cache slot */
-                    uint32_t *fullpix=NULL;int fw=0,fh=0;ui_message(info.title[0]?info.title:"Gallery","Loading full image...");
-                    if(load_decoded_page_full(&info,page,&fullpix,&fw,&fh,&pix)){
+                    uint32_t *fullpix=NULL;int fw=0,fh=0;int full_loaded=0;
+                    for(;;){
+                        ui_message(info.title[0]?info.title:"Gallery","Loading full image...");
+                        if(load_decoded_page_full(&info,page,&fullpix,&fw,&fh,&pix)){full_loaded=1;break;}
+                        char what[112];snprintf(what,sizeof(what),"Full-size image %d/%d could not be loaded.",page+1,info.num_pages);
+                        int choice=reader_retry_choice(what,g->id,page);
+                        if(choice==0)break;
+                    }
+                    if(full_loaded){
                         if(fw>iw || fh>ih){
                             /* Keep the preview in the LRU cache when it survived
                              * the full-size allocation. If OOM recovery had to
                              * release it, pix is NULL and there is nothing to keep. */
                             if(pix)page_cache_put(info.media_id,page,pix,iw,ih);
-                            pix=fullpix; iw=fw; ih=fh; full=1; zoom=4; panx=pany=0; pan_active=0;
-                            {char d[128];snprintf(d,sizeof(d),"full image installed width=%d height=%d",fw,fh);nh_log_page_step(&info,page,"full-ui-success",d);}
+                            pix=fullpix; iw=fw; ih=fh; full=1;
+                            /* Recalculate the fit percentage using the full-resolution
+                             * dimensions. The displayed percentage remains source-relative:
+                             * 100% always means native 1:1 pixels. */
+                            {int vw=tate_mode?SCREEN_H:SCREEN_W;
+                             int vh=tate_mode?SCREEN_W:SCREEN_H;
+                             zoom_pct=reader_fit_zoom_percent(fw,fh,vw,vh);}
+                            fit_to_screen=1;
+                            panx=pany=0;pan_active=0;
+                            {char d[192];snprintf(d,sizeof(d),"full image installed width=%d height=%d; zoom reset to %d%% fit (100%% = 1:1)",fw,fh,zoom_pct);nh_log_page_step(&info,page,"full-ui-success",d);}
                         } else {
                             /* A successful full endpoint must still be larger than the thumbnail.
                                Do not silently replace the viewer with the same thumbnail. */
@@ -322,28 +472,64 @@ int reader_run(const Gallery *g){
                     }
                 }
             }
-            if(pressed&PSP_CTRL_CROSS){if(zoom<4)zoom++;panx=pany=0;pan_active=0;}
-            if(pressed&PSP_CTRL_CIRCLE){if(zoom>0)zoom--;panx=pany=0;pan_active=0;}
-            if(zoom>0){
-                static const int pct[]={50,65,80,100};
+            /* Rotate the zoom axis with Tate mode. The normal viewer uses
+             * vertical input; Tate mode maps that logical axis to physical
+             * right/left (and analog X). Zoom never clears the current pan. */
+            int zoom_dir=0;
+            if(held&PSP_CTRL_SQUARE){
+                if(tate_mode){
+                    if(held&PSP_CTRL_RIGHT)zoom_dir=1;
+                    else if(held&PSP_CTRL_LEFT)zoom_dir=-1;
+                    else if(ax>24)zoom_dir=1;
+                    else if(ax<-24)zoom_dir=-1;
+                }else{
+                    if(held&PSP_CTRL_UP)zoom_dir=1;
+                    else if(held&PSP_CTRL_DOWN)zoom_dir=-1;
+                    else if(ay<-24)zoom_dir=1;
+                    else if(ay>24)zoom_dir=-1;
+                }
+            }
+            int zoom_active=(zoom_dir!=0);
+            if(zoom_active){
+                int zoom_speed=settings_reader_scroll_speed();
+                int step=3+zoom_speed/3; /* 3-6 percentage points per 16ms */
+                zoom_pct+=zoom_dir*step;
+                if(zoom_pct<1)zoom_pct=1;
+                if(zoom_pct>READER_MAX_ZOOM_PERCENT)zoom_pct=READER_MAX_ZOOM_PERCENT;
+                fit_to_screen=0;
+            }
+            if(zoom_pct>0){
                 int view_w=tate_mode?SCREEN_H:SCREEN_W,view_h=tate_mode?SCREEN_W:SCREEN_H;
-                int dw=(int)((long)iw*pct[zoom-1]/100),dh=(int)((long)ih*pct[zoom-1]/100);int vx=0,vy=0;
-                int key_speed_x=dw>view_w?((dw/90)>8?(dw/90):8):0,key_speed_y=dh>view_h?((dh/90)>8?(dh/90):8):0;
-                int pan_left=tate_mode?PSP_CTRL_DOWN:PSP_CTRL_LEFT;
-                int pan_right=tate_mode?PSP_CTRL_UP:PSP_CTRL_RIGHT;
-                int pan_up=tate_mode?PSP_CTRL_LEFT:PSP_CTRL_UP;
-                int pan_down=tate_mode?PSP_CTRL_RIGHT:PSP_CTRL_DOWN;
-                if(held&pan_left)vx-=key_speed_x;
-                if(held&pan_right)vx+=key_speed_x;
-                if(held&pan_up)vy-=key_speed_y;
-                if(held&pan_down)vy+=key_speed_y;
-                int pan_ax=tate_mode?-ay:ax,pan_ay=tate_mode?ax:ay;
-                int axabs=pan_ax<0?-pan_ax:pan_ax,ayabs=pan_ay<0?-pan_ay:pan_ay;
-                if(axabs>10&&dw>view_w){int n=axabs-10,q=(n*n)/((118*118)/100),speed=key_speed_x+(dw/70)*q/100;if(speed<key_speed_x)speed=key_speed_x;if(speed>80)speed=80;vx+=pan_ax>0?speed:-speed;}
-                if(ayabs>10&&dh>view_h){int n=ayabs-10,q=(n*n)/((118*118)/100),speed=key_speed_y+(dh/70)*q/100;if(speed<key_speed_y)speed=key_speed_y;if(speed>80)speed=80;vy+=pan_ay>0?speed:-speed;}
+                int dw=iw,dh=ih,vx=0,vy=0;
+                reader_scaled_dimensions(iw,ih,view_w,view_h,zoom_pct,&dw,&dh);
+                int scale=settings_reader_scroll_speed();
+                int key_speed_x=dw>view_w?((dw/90)>8?(dw/90):8)*scale/5:0;
+                int key_speed_y=dh>view_h?((dh/90)>8?(dh/90):8)*scale/5:0;
+                if(key_speed_x<1)key_speed_x=1;if(key_speed_y<1)key_speed_y=1;
+                int pan_left=tate_mode?PSP_CTRL_UP:PSP_CTRL_LEFT;
+                int pan_right=tate_mode?PSP_CTRL_DOWN:PSP_CTRL_RIGHT;
+                int pan_up=tate_mode?PSP_CTRL_RIGHT:PSP_CTRL_UP;
+                int pan_down=tate_mode?PSP_CTRL_LEFT:PSP_CTRL_DOWN;
+                if(!(held&PSP_CTRL_SQUARE)){
+                    if(held&pan_left)vx-=key_speed_x;
+                    if(held&pan_right)vx+=key_speed_x;
+                    if(held&pan_up)vy-=key_speed_y;
+                    if(held&pan_down)vy+=key_speed_y;
+                }
+                if(!(held&PSP_CTRL_SQUARE)){
+                    int pan_ax=tate_mode?ay:ax,pan_ay=tate_mode?-ax:ay;
+                    int axabs=pan_ax<0?-pan_ax:pan_ax,ayabs=pan_ay<0?-pan_ay:pan_ay;
+                    if(axabs>10&&dw>view_w){int n=axabs-10,q=(n*n)/((118*118)/100),speed=key_speed_x+(dw/70)*q/100;if(speed<key_speed_x)speed=key_speed_x;if(speed>80)speed=80;vx+=pan_ax>0?speed:-speed;}
+                    if(ayabs>10&&dh>view_h){int n=ayabs-10,q=(n*n)/((118*118)/100),speed=key_speed_y+(dh/70)*q/100;if(speed<key_speed_y)speed=key_speed_y;if(speed>80)speed=80;vy+=pan_ay>0?speed:-speed;}
+                }
                 panx+=vx;pany+=vy;int cw=dw>view_w?(int)((long)iw*view_w/dw):iw,ch=dh>view_h?(int)((long)ih*view_h/dh):ih,maxx=(iw-cw)/2,maxy=(ih-ch)/2;if(panx>maxx)panx=maxx;if(panx<-maxx)panx=-maxx;if(pany>maxy)pany=maxy;if(pany<-maxy)pany=-maxy;
-                pan_active=(vx!=0||vy!=0);
+                /* Nearest-sample rendering while the zoom control is held keeps
+                 * the continuous zoom responsive. The next settled frame uses
+                 * the normal filtered renderer. */
+                pan_active=zoom_active||(vx!=0||vy!=0);
             }else pan_active=0;
+            if((pressed&PSP_CTRL_LTRIGGER) && page>0 && !(held&PSP_CTRL_RTRIGGER)){if(full)image_free(pix);page--;zoom_pct=100;fit_to_screen=1;panx=pany=0;full=0;pan_active=0;break;}
+            if((pressed&PSP_CTRL_RTRIGGER) && page+1<info.num_pages && !(held&(PSP_CTRL_UP|PSP_CTRL_DOWN))){if(full)image_free(pix);page++;zoom_pct=100;fit_to_screen=1;panx=pany=0;full=0;pan_active=0;break;}
             sceKernelDelayThread(16000);
         }
     }

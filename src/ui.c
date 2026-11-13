@@ -1,5 +1,6 @@
 #include "app.h"
 #include "font.h"
+#include <psputility_osk.h>
 #include "memprof.h"
 #include <stdlib.h>
 #include <pspge.h>
@@ -148,15 +149,22 @@ void ui_free_memory_probe_resume(void){if(g_free_memory_probe_paused){g_free_mem
 static void draw_free_memory_overlay(void){
     char label[32];
     int width,x;
-    if(settings_tate_mode() || !settings_show_free_memory())return;
+    if(!settings_show_free_memory())return;
     if(g_free_memory_probe_paused){
-        snprintf(label,sizeof(label),"FREE BUSY");
+        snprintf(label,sizeof(label),"MEM BUSY");
     }else if(g_free_memory_valid){
         unsigned int whole=g_free_memory_bytes/FREE_MEM_MIB;
         unsigned int hundredths=((g_free_memory_bytes%FREE_MEM_MIB)*100U)/FREE_MEM_MIB;
-        snprintf(label,sizeof(label),"FREE %u.%02u MiB",whole,hundredths);
-    }else snprintf(label,sizeof(label),"FREE --");
+        snprintf(label,sizeof(label),"MEM %u.%02u MiB",whole,hundredths);
+    }else snprintf(label,sizeof(label),"MEM --");
+    if(settings_tate_mode()){
+        int height=font_line_height(1);
+        ui_fill_rect_alpha(SCREEN_W-18,0,18,160,0x88000000);
+        font_draw_rotated(SCREEN_W-height,4,1,label,UI_COLOR_ALT);
+        return;
+    }
     width=font_width(1,label);x=SCREEN_W-6-width;if(x<2)x=2;
+    ui_fill_rect_alpha(x-3,0,width+6,16,0x88000000);
     font_draw_box(x,2,width,1,label,UI_COLOR_ALT,0);
 }
 
@@ -300,88 +308,150 @@ static unsigned int ui_bilerp8(unsigned int a,unsigned int b,unsigned int c,unsi
 }
 
 /* Tate reader viewport: logical portrait coordinates (272x480) are rotated
- * clockwise into the PSP's physical 480x272 framebuffer. Settled frames are
- * cached in the existing full-screen EDRAM bitmap slot; active panning uses
- * the fast integer sampler and deliberately bypasses that cache. */
+ * clockwise into the PSP's physical 480x272 framebuffer. The fast-pan path
+ * traverses physical rows (contiguous destination writes), not logical rows
+ * (which would stride through framebuffer memory one pixel at a time). Source
+ * coordinate maps are precomputed once per frame to keep the PSP hot loop
+ * limited to sampling and writing pixels. Settled frames use the EDRAM cache. */
 void ui_draw_bitmap_crop_tate(const uint32_t *pixels,int pw,int ph,int sx,int sy,
                               int sw,int sh,int x,int y,int w,int h,int fast){
     uint32_t *fb=framebuffer();
     uint32_t *cache=NULL;
-    int cache_hit=0,cacheable=0;
+    int cacheable=0,cache_hit=0;
     UiBitmapCacheKey *key=&g_bitmap_key_large;
-    int view_w=SCREEN_H,view_h=SCREEN_W;
+    /* Tate's logical width is SCREEN_H (272) and logical height is SCREEN_W
+     * (480), so these maps cover every possible output coordinate. */
+    uint16_t x0s[SCREEN_H],x1s[SCREEN_H],wxs[SCREEN_H];
+    uint16_t y0s[SCREEN_W],y1s[SCREEN_W],wys[SCREEN_W];
+
     if(!fb||!pixels||pw<=0||ph<=0||sw<=0||sh<=0||w<=0||h<=0)return;
     if(sx<0||sy<0||sx+sw>pw||sy+sh>ph)return;
-    if(x<0||y<0||x+w>view_w||y+h>view_h)return;
+    if(x<0||y<0||x+w>SCREEN_H||y+h>SCREEN_W)return;
+
     if(!fast && g_bitmap_cache_large){
-        cacheable=1;cache=g_bitmap_cache_large;
-        cache_hit=key->valid&&key->rotated&&key->source==pixels&&key->pw==pw&&key->ph==ph&&
-                  key->sx==sx&&key->sy==sy&&key->sw==sw&&key->sh==sh&&
-                  key->x==x&&key->y==y&&key->w==w&&key->h==h;
+        cacheable=1;
+        cache=g_bitmap_cache_large;
+        cache_hit=key->valid&&key->rotated&&key->source==pixels&&
+                  key->pw==pw&&key->ph==ph&&key->sx==sx&&key->sy==sy&&
+                  key->sw==sw&&key->sh==sh&&key->x==x&&key->y==y&&
+                  key->w==w&&key->h==h;
         if(cache_hit){
             for(int row=0;row<SCREEN_H;row++)
-                memcpy(fb+(size_t)row*FB_W,cache+(size_t)row*SCREEN_W,
+                memcpy(fb+(size_t)row*FB_W,
+                       cache+(size_t)row*SCREEN_W,
                        (size_t)SCREEN_W*sizeof(uint32_t));
             key->age=++g_bitmap_cache_clock;
             return;
         }
-        for(size_t i=0;i<(size_t)SCREEN_W*SCREEN_H;i++)cache[i]=0xFF000000U;
+        for(size_t i=0;i<(size_t)SCREEN_W*SCREEN_H;i++)
+            cache[i]=0xFF000000U;
     }
-    for(int dy=0;dy<h;dy++){
-        int logical_y=y+dy;
-        int phys_x=SCREEN_W-1-logical_y;
-        int sy0,sy1;
-        unsigned int wy=0;
-        int64_t fy;
+
+    /* Map logical X to source X. In the physical framebuffer this becomes
+     * the output row, so each mapped source column is reused for one row. */
+    for(int dx=0;dx<w;dx++){
         if(fast){
-            unsigned int iy=((unsigned int)(2*dy+1)*(unsigned int)sh)/(unsigned int)(2*h);
-            if(iy>=(unsigned int)sh)iy=(unsigned int)sh-1U;
-            sy0=sy+(int)iy;sy1=sy0;
+            unsigned int ix=((unsigned int)(2*dx+1)*(unsigned int)sw)/
+                            (unsigned int)(2*w);
+            if(ix>=(unsigned int)sw)ix=(unsigned int)sw-1U;
+            x0s[dx]=(uint16_t)ix;
         }else{
-            fy=(((int64_t)(2*dy+1)*sh*32768)/(int64_t)h)-32768;
+            int64_t fx=(((int64_t)(2*dx+1)*sw*32768)/(int64_t)w)-32768;
+            int x0,x1;
+            unsigned int wx;
+            if(fx<0)fx=0;
+            if(fx>((int64_t)(sw-1)<<16))fx=(int64_t)(sw-1)<<16;
+            x0=(int)(fx>>16);
+            x1=x0+1<sw?x0+1:x0;
+            wx=(unsigned int)(((uint32_t)(fx&65535)+128U)>>8);
+            if(wx>256U)wx=256U;
+            x0s[dx]=(uint16_t)x0;
+            x1s[dx]=(uint16_t)x1;
+            wxs[dx]=(uint16_t)wx;
+        }
+    }
+
+    /* Map logical Y to source Y. Reversing this map while writing each
+     * physical row makes destination X increase contiguously after rotation. */
+    for(int dy=0;dy<h;dy++){
+        if(fast){
+            unsigned int iy=((unsigned int)(2*dy+1)*(unsigned int)sh)/
+                            (unsigned int)(2*h);
+            if(iy>=(unsigned int)sh)iy=(unsigned int)sh-1U;
+            y0s[dy]=(uint16_t)iy;
+        }else{
+            int64_t fy=(((int64_t)(2*dy+1)*sh*32768)/(int64_t)h)-32768;
+            int y0,y1;
+            unsigned int wy;
             if(fy<0)fy=0;
             if(fy>((int64_t)(sh-1)<<16))fy=(int64_t)(sh-1)<<16;
-            sy0=sy+(int)(fy>>16);sy1=sy0+1<sy+sh?sy0+1:sy0;
-            wy=(unsigned int)(((uint32_t)(fy&65535)+128U)>>8);if(wy>256U)wy=256U;
-        }
-        for(int dx=0;dx<w;dx++){
-            int logical_x=x+dx;
-            int phys_y=logical_x;
-            int phys_x_now=phys_x;
-            uint32_t out;
-            if(fast){
-                unsigned int ix=((unsigned int)(2*dx+1)*(unsigned int)sw)/(unsigned int)(2*w);
-                if(ix>=(unsigned int)sw)ix=(unsigned int)sw-1U;
-                out=pixels[(size_t)sy0*(size_t)pw+(size_t)(sx+(int)ix)];
-            }else{
-                int64_t fx=(((int64_t)(2*dx+1)*sw*32768)/(int64_t)w)-32768;
-                int sx0,sx1;
-                unsigned int wx,aa,rr,gg,bb;
-                uint32_t p00,p10,p01,p11;
-                if(fx<0)fx=0;
-                if(fx>((int64_t)(sw-1)<<16))fx=(int64_t)(sw-1)<<16;
-                sx0=sx+(int)(fx>>16);sx1=sx0+1<sx+sw?sx0+1:sx0;
-                wx=(unsigned int)(((uint32_t)(fx&65535)+128U)>>8);if(wx>256U)wx=256U;
-                p00=pixels[(size_t)sy0*(size_t)pw+(size_t)sx0];
-                p10=pixels[(size_t)sy0*(size_t)pw+(size_t)sx1];
-                p01=pixels[(size_t)sy1*(size_t)pw+(size_t)sx0];
-                p11=pixels[(size_t)sy1*(size_t)pw+(size_t)sx1];
-                aa=ui_bilerp8(p00>>24,p10>>24,p01>>24,p11>>24,wx,wy);
-                rr=ui_bilerp8(p00&255U,p10&255U,p01&255U,p11&255U,wx,wy);
-                gg=ui_bilerp8((p00>>8)&255U,(p10>>8)&255U,(p01>>8)&255U,(p11>>8)&255U,wx,wy);
-                bb=ui_bilerp8((p00>>16)&255U,(p10>>16)&255U,(p01>>16)&255U,(p11>>16)&255U,wx,wy);
-                out=(aa<<24)|(bb<<16)|(gg<<8)|rr;
-            }
-            if(cacheable)cache[(size_t)phys_y*SCREEN_W+(size_t)phys_x_now]=out;
-            else fb[(size_t)phys_y*FB_W+(size_t)phys_x_now]=out;
+            y0=(int)(fy>>16);
+            y1=y0+1<sh?y0+1:y0;
+            wy=(unsigned int)(((uint32_t)(fy&65535)+128U)>>8);
+            if(wy>256U)wy=256U;
+            y0s[dy]=(uint16_t)y0;
+            y1s[dy]=(uint16_t)y1;
+            wys[dy]=(uint16_t)wy;
         }
     }
+
+    /* Logical X maps to physical Y; logical Y maps to reversed physical X.
+     * Work in small output tiles: within each tile framebuffer/cache writes
+     * are contiguous, while source rows remain close enough to reuse cache
+     * lines across neighboring output rows. This keeps the rotation from
+     * turning either side of the copy into a full-frame strided access.
+     */
+    for(int dx_block=0;dx_block<w;dx_block+=16){
+        int dx_end=dx_block+16;
+        if(dx_end>w)dx_end=w;
+        for(int dy_block=0;dy_block<h;dy_block+=16){
+            int dy_end=dy_block+16;
+            if(dy_end>h)dy_end=h;
+            for(int dx=dx_block;dx<dx_end;dx++){
+                int phys_y=x+dx;
+                unsigned int x0=x0s[dx],x1=fast?x0:x1s[dx];
+                unsigned int wx=fast?0U:wxs[dx];
+                for(int dy=dy_end-1;dy>=dy_block;dy--){
+                    int phys_x=SCREEN_W-1-(y+dy);
+                    uint32_t out;
+                    if(fast){
+                        out=pixels[(size_t)(sy+(int)y0s[dy])*(size_t)pw+
+                                   (size_t)(sx+(int)x0)];
+                    }else{
+                        unsigned int y0=y0s[dy],y1=y1s[dy],wy=wys[dy];
+                        uint32_t p00=pixels[(size_t)(sy+(int)y0)*(size_t)pw+
+                                            (size_t)(sx+(int)x0)];
+                        uint32_t p10=pixels[(size_t)(sy+(int)y0)*(size_t)pw+
+                                            (size_t)(sx+(int)x1)];
+                        uint32_t p01=pixels[(size_t)(sy+(int)y1)*(size_t)pw+
+                                            (size_t)(sx+(int)x0)];
+                        uint32_t p11=pixels[(size_t)(sy+(int)y1)*(size_t)pw+
+                                            (size_t)(sx+(int)x1)];
+                        unsigned int aa=ui_bilerp8(p00>>24,p10>>24,p01>>24,p11>>24,wx,wy);
+                        unsigned int rr=ui_bilerp8(p00&255U,p10&255U,p01&255U,p11&255U,wx,wy);
+                        unsigned int gg=ui_bilerp8((p00>>8)&255U,(p10>>8)&255U,
+                                                   (p01>>8)&255U,(p11>>8)&255U,wx,wy);
+                        unsigned int bb=ui_bilerp8((p00>>16)&255U,(p10>>16)&255U,
+                                                   (p01>>16)&255U,(p11>>16)&255U,wx,wy);
+                        out=(aa<<24)|(bb<<16)|(gg<<8)|rr;
+                    }
+                    if(cacheable)
+                        cache[(size_t)phys_y*SCREEN_W+(size_t)phys_x]=out;
+                    else
+                        fb[(size_t)phys_y*FB_W+(size_t)phys_x]=out;
+                }
+            }
+        }
+    }
+
     if(cacheable){
-        key->source=pixels;key->pw=pw;key->ph=ph;key->sx=sx;key->sy=sy;
-        key->sw=sw;key->sh=sh;key->x=x;key->y=y;key->w=w;key->h=h;
+        key->source=pixels;key->pw=pw;key->ph=ph;
+        key->sx=sx;key->sy=sy;key->sw=sw;key->sh=sh;
+        key->x=x;key->y=y;key->w=w;key->h=h;
         key->age=++g_bitmap_cache_clock;key->valid=1;key->rotated=1;
         for(int row=0;row<SCREEN_H;row++)
-            memcpy(fb+(size_t)row*FB_W,cache+(size_t)row*SCREEN_W,
+            memcpy(fb+(size_t)row*FB_W,
+                   cache+(size_t)row*SCREEN_W,
                    (size_t)SCREEN_W*sizeof(uint32_t));
     }
 }
@@ -720,6 +790,35 @@ void ui_loading_note(const char *text){
 }
 void ui_wait_buttons_released(void){SceCtrlData pad;for(;;){sceCtrlReadBufferPositive(&pad,1);if(pad.Buttons==0)break;sceKernelDelayThread(30000);}g_last_buttons=0;sceKernelDelayThread(120000);}
 int ui_error_choice(const char *message){ui_message("NHPSP",message);ui_wait_buttons_released();for(;;){SceCtrlData pad;sceCtrlReadBufferPositive(&pad,1);uint32_t b=pad.Buttons,pressed=b&~g_last_buttons;g_last_buttons=b;if(pressed&PSP_CTRL_CROSS){sceKernelDelayThread(120000);return PSP_CTRL_CROSS;}if(pressed&PSP_CTRL_TRIANGLE){sceKernelDelayThread(120000);return PSP_CTRL_TRIANGLE;}sceKernelDelayThread(30000);}}
+
+/* Small modal shown only for network request failures. Keep retry and reconnect
+ * distinct: a live AP association does not guarantee the TCP route survived. */
+int ui_network_error_choice(const char *message){
+    static const char *items[]={"Retry request","Back","Reconnect Wi-Fi"};
+    int selected=0;
+    ui_wait_buttons_released();
+    for(;;){
+        ui_clear(UI_COLOR_BG);
+        font_draw(10,8,1,"NETWORK REQUEST FAILED",UI_COLOR_ALT);
+        ui_fill_rect(8,22,464,1,UI_COLOR_LINE);
+        font_draw_box_wrap(20,34,440,1,message?message:"The request timed out.",UI_COLOR_FG,0,3);
+        ui_fill_rect_alpha(118,142,244,104,0xE8000000);
+        ui_fill_rect(118,142,244,1,UI_COLOR_LINE);
+        for(int i=0;i<3;i++){
+            int y=158+i*25;
+            if(i==selected) ui_fill_rect_alpha(128,y-3,224,20,0xD0506070);
+            font_draw(142,y,1,i==selected?">":" ",i==selected?UI_COLOR_ACCENT:UI_COLOR_SUB);
+            font_draw(160,y,1,items[i],i==selected?UI_COLOR_ACCENT:UI_COLOR_FG);
+        }
+        font_draw(128,226,1,"UP/DOWN SELECT   X CONFIRM",UI_COLOR_SUB);
+        ui_present();
+        int p=ui_poll(); if(!p)continue;
+        if(p&PSP_CTRL_TRIANGLE){sceKernelDelayThread(120000);return 0;}
+        if(p&PSP_CTRL_UP){if(--selected<0)selected=2;}
+        else if(p&PSP_CTRL_DOWN){if(++selected>2)selected=0;}
+        else if(p&PSP_CTRL_CROSS){sceKernelDelayThread(120000);return selected==0?1:selected==2?2:0;}
+    }
+}
 int ui_main_menu(void){
     static const char *items[] = {"POPULAR GALLERIES","LATEST GALLERIES","SEARCH","FAVORITES","SETTINGS","EXIT"};
     enum{N=6};
@@ -745,7 +844,7 @@ int ui_main_menu(void){
 }
 
 /* Software keyboard: no GU, no extra libraries, no allocations. */
-int ui_text_input(const char *title,char *buf,size_t cap){
+static int ui_text_input_current(const char *title,char *buf,size_t cap){
     static const char rows[4][11]={"1234567890","qwertyuiop","asdfghjkl-","zxcvbnm.:\""};
     static const char *bottom[4]={"SPACE","DEL","CLEAR","OK"};
     enum{COLS=10,CW=44,CH=23,GX=20,GY=66,STEP=27};
@@ -804,6 +903,194 @@ int ui_text_input(const char *title,char *buf,size_t cap){
     }
 }
 
+
+static void text_to_ucs2(const char *src,unsigned short *dst,int cap){
+    int n=0;const unsigned char *p=(const unsigned char*)(src?src:"");
+    while(*p&&n<cap-1){unsigned int cp;if(*p<0x80){cp=*p++;}else if((*p&0xE0)==0xC0&&p[1]){cp=((unsigned int)(p[0]&0x1F)<<6)|(p[1]&0x3F);p+=2;}else if((*p&0xF0)==0xE0&&p[1]&&p[2]){cp=((unsigned int)(p[0]&0x0F)<<12)|((unsigned int)(p[1]&0x3F)<<6)|(p[2]&0x3F);p+=3;}else{p++;continue;}if(cp>0xFFFF)cp='?';dst[n++]=(unsigned short)cp;}
+    dst[n]=0;
+}
+static void ucs2_to_text(const unsigned short *src,char *dst,size_t cap){
+    size_t n=0;if(!cap)return;dst[0]=0;
+    while(*src&&n+4<cap){unsigned int c=*src++;if(c<0x80){dst[n++]=(char)c;}else if(c<0x800){dst[n++]=(char)(0xC0|(c>>6));dst[n++]=(char)(0x80|(c&63));}else{dst[n++]=(char)(0xE0|(c>>12));dst[n++]=(char)(0x80|((c>>6)&63));dst[n++]=(char)(0x80|(c&63));}}
+    dst[n]=0;
+}
+
+/* Sony's firmware keyboard. Utility rendering owns the display while active. */
+static int ui_text_input_sony(const char *title,char *buf,size_t cap){
+    unsigned short desc[32],intext[128],outtext[128];
+    SceUtilityOskData data;SceUtilityOskParams params;
+    int finished=0;
+    if(!buf||cap<2)return 0;
+    memset(&data,0,sizeof(data));memset(&params,0,sizeof(params));
+    text_to_ucs2(title?title:"Search",desc,32);
+    text_to_ucs2(buf,intext,128);memset(outtext,0,sizeof(outtext));
+    data.language=PSP_UTILITY_OSK_LANGUAGE_ENGLISH;
+    data.inputtype=PSP_UTILITY_OSK_INPUTTYPE_LATIN_DIGIT|
+                   PSP_UTILITY_OSK_INPUTTYPE_LATIN_SYMBOL|
+                   PSP_UTILITY_OSK_INPUTTYPE_LATIN_LOWERCASE|
+                   PSP_UTILITY_OSK_INPUTTYPE_LATIN_UPPERCASE|
+                   PSP_UTILITY_OSK_INPUTTYPE_URL;
+    data.lines=1;data.unk_24=0;data.desc=desc;data.intext=intext;
+    data.outtextlength=128;data.outtext=outtext;
+    data.outtextlimit=(int)(cap-1);if(data.outtextlimit>96)data.outtextlimit=96;
+    params.base.size=sizeof(params);
+    params.base.language=PSP_SYSTEMPARAM_LANGUAGE_ENGLISH;
+    params.base.buttonSwap=PSP_UTILITY_ACCEPT_CROSS;
+    params.base.graphicsThread=17;params.base.accessThread=19;
+    params.base.fontThread=18;params.base.soundThread=16;
+    params.datacount=1;params.data=&data;params.state=PSP_UTILITY_OSK_DIALOG_NONE;
+    if(sceUtilityOskInitStart(&params)<0)return 0;
+    {
+        int shutdown_started=0,drain_frames=0;
+        while(!finished&&g_running){
+            int state=sceUtilityOskGetStatus();
+            if(state==PSP_UTILITY_DIALOG_VISIBLE)sceUtilityOskUpdate(1);
+            else if(state==PSP_UTILITY_DIALOG_QUIT&&!shutdown_started){
+                if(sceUtilityOskShutdownStart()<0)break;
+                shutdown_started=1;
+            }else if(state==PSP_UTILITY_DIALOG_NONE)finished=1;
+            /* FINISHED is an intermediate terminal status; SDK utility
+             * dialogs settle to NONE after shutdown has completed. */
+            sceDisplayWaitVblankStart();sceKernelDelayThread(5000);
+        }
+        /* ShutdownStart is valid only after QUIT. Do not call it again after
+         * FINISHED; simply wait for the documented NONE state. */
+        if(!finished&&g_running){
+            int state=sceUtilityOskGetStatus();
+            if(state==PSP_UTILITY_DIALOG_QUIT&&!shutdown_started){
+                if(sceUtilityOskShutdownStart()>=0)shutdown_started=1;
+            }
+        }
+        while(sceUtilityOskGetStatus()!=PSP_UTILITY_DIALOG_NONE && drain_frames++<300){
+            sceDisplayWaitVblankStart();sceKernelDelayThread(5000);
+        }
+    }
+    ui_wait_buttons_released();
+    if(finished&&data.result==PSP_UTILITY_OSK_RESULT_CHANGED){ucs2_to_text(outtext,buf,cap);return buf[0]!=0;}
+    return 0;
+}
+
+/* Danzeff-style input model (analog-selected 3x3 cells, four face-button
+ * characters, L for numbers, R for shift), adapted to the built-in font.
+ * No Danzeff PNG assets are loaded or allocated; only this tiny char table is
+ * resident. The original DanzeffOSLib interaction model is by Danzel. */
+static const unsigned char danzeff_chars[4][3][3][4]={
+    {{{',','a','b','c'},{'.','d','e','f'},{'!','g','h','i'}},
+     {{'-','j','k','l'},{'\b','m',' ','n'},{'?','o','p','q'}},
+     {{'(','r','s','t'},{':','u','v','w'},{')','x','y','z'}}},
+    {{{'^','A','B','C'},{'@','D','E','F'},{'*','G','H','I'}},
+     {{'_','J','K','L'},{'\b','M',' ','N'},{'"','O','P','Q'}},
+     {{'=','R','S','T'},{';','U','V','W'},{'/','X','Y','Z'}}},
+    {{{0,0,0,'1'},{0,0,0,'2'},{0,0,0,'3'}},
+     {{0,0,0,'4'},{'\b',0,' ','5'},{0,0,0,'6'}},
+     {{0,0,0,'7'},{0,0,0,'8'},{0,0,'0','9'}}},
+    {{{'\'', '(','.',')'},{'"','<','\'','>'},{'-','[','_',']'}},
+     {{'!','{','?','}'},{'\b',0,' ',0},{'+','\\','=','/'}},
+     {{':','@',';','#'},{'~','$','`','%'},{'*','^','|','&'}}}
+};
+/* Draw the four characters in the physical PSP face-button arrangement:
+ * Triangle above, Cross below, Square to the left, Circle to the right.
+ * A tiny label is used only for non-printing actions such as delete/space. */
+static void danzeff_draw_keychar(int bx,int by,int w,int h,unsigned char ch,
+                                int position,uint32_t color){
+    char label[4];
+    int tw,x,y;
+    if(!ch)strcpy(label,"-");
+    else if(ch=='\b')strcpy(label,"DEL");
+    else if(ch==' ')strcpy(label,"SP");
+    else{label[0]=(char)ch;label[1]=0;}
+    tw=font_width(1,label);
+    if(position==0){                 /* Triangle: top */
+        x=bx+(w-tw)/2;y=by+1;
+    }else if(position==1){           /* Square: left */
+        x=bx+2+(24-tw)/2;y=by+(h-11)/2;
+    }else if(position==2){           /* Cross: bottom */
+        x=bx+(w-tw)/2;y=by+h-12;
+    }else{                           /* Circle: right */
+        x=bx+w-26+(24-tw)/2;y=by+(h-11)/2;
+    }
+    font_draw(x,y,1,label,color);
+}
+
+static int ui_text_input_danzeff(const char *title,char *buf,size_t cap){
+    int sx=1,sy=1,mode=0,previous=0;size_t len,cursor;
+    if(!buf || cap<2)return 0;
+    len=strlen(buf);
+    if(len>=cap){len=cap-1;buf[len]=0;}
+    cursor=len;
+    ui_wait_buttons_released();
+    while(g_running){
+        SceCtrlData pad;memset(&pad,0,sizeof(pad));sceCtrlReadBufferPositive(&pad,1);
+        int buttons=pad.Buttons,pressed=buttons&~previous;previous=buttons;
+        int nx=pad.Lx<85?0:pad.Lx>170?2:1,ny=pad.Ly<85?0:pad.Ly>170?2:1;
+        sx=nx;sy=ny;
+        int shift=(buttons&PSP_CTRL_RTRIGGER)!=0;
+        if(pressed&PSP_CTRL_SELECT){ui_wait_buttons_released();return 0;}
+        if(pressed&PSP_CTRL_LTRIGGER)mode^=1;
+        if(pressed&PSP_CTRL_LEFT){if(cursor>0)cursor--;}
+        else if(pressed&PSP_CTRL_RIGHT){if(cursor<len)cursor++;}
+        else if(pressed&PSP_CTRL_UP){
+            if(cursor>0){memmove(buf+cursor-1,buf+cursor,len-cursor+1);cursor--;len--;}
+        }
+        else if(pressed&PSP_CTRL_DOWN){ui_wait_buttons_released();return len>0;}
+        else if(pressed&PSP_CTRL_START){ui_wait_buttons_released();return len>0;}
+        else if(pressed&(PSP_CTRL_TRIANGLE|PSP_CTRL_SQUARE|PSP_CTRL_CROSS|PSP_CTRL_CIRCLE)){
+            int choice=(pressed&PSP_CTRL_TRIANGLE)?0:(pressed&PSP_CTRL_SQUARE)?1:(pressed&PSP_CTRL_CROSS)?2:3;
+            unsigned char ch=danzeff_chars[mode*2+(shift?1:0)][sy][sx][choice];
+            if(ch=='\b'){
+                if(cursor>0){memmove(buf+cursor-1,buf+cursor,len-cursor+1);cursor--;len--;}
+            }else if(ch && len+1<cap){
+                memmove(buf+cursor+1,buf+cursor,len-cursor+1);
+                buf[cursor++]=(char)ch;len++;
+            }
+        }
+        ui_clear(UI_COLOR_BG);
+        font_draw(10,8,1,title?title:"SEARCH",UI_COLOR_ALT);
+        ui_fill_rect(8,22,464,1,UI_COLOR_LINE);
+        ui_fill_rect_alpha(12,30,456,34,0xA8000000);
+        {
+            char edit[128],shown[128];
+            size_t left=cursor,right=len-cursor;
+            if(left+right+2>sizeof(edit))right=sizeof(edit)-left-2;
+            memcpy(edit,buf,left);edit[left]='|';
+            memcpy(edit+left+1,buf+cursor,right);edit[left+right+1]=0;
+            fit_ellipsis(shown,sizeof(shown),edit,424,1);
+            font_draw_box(20,42,424,1,shown,UI_COLOR_FG,0);
+        }
+        {
+            const char *mode_label = mode ? (shift ? "DANZEFF / EXTRA SYMBOLS" : "DANZEFF / NUMBERS")
+                                          : (shift ? "DANZEFF / UPPERCASE" : "DANZEFF / LETTERS");
+            font_draw(20,74,1,mode_label,UI_COLOR_ALT);
+        }
+        for(int y=0;y<3;y++)for(int x=0;x<3;x++){
+            int bx=27+x*143,by=96+y*42,active=(x==sx&&y==sy);
+            ui_fill_rect_alpha(bx,by,136,36,active?0xD0445668:0x90000000);
+            ui_outline_rect(bx,by,136,36,active?UI_COLOR_ACCENT:UI_COLOR_LINE);
+            const unsigned char *keys=danzeff_chars[mode*2+(shift?1:0)][y][x];
+            uint32_t key_color=active?UI_COLOR_ACCENT:UI_COLOR_FG;
+            danzeff_draw_keychar(bx,by,136,36,keys[0],0,key_color); /* Triangle */
+            danzeff_draw_keychar(bx,by,136,36,keys[1],1,key_color); /* Square */
+            danzeff_draw_keychar(bx,by,136,36,keys[2],2,key_color); /* Cross */
+            danzeff_draw_keychar(bx,by,136,36,keys[3],3,key_color); /* Circle */
+        }
+        ui_fill_rect(0,FOOT_Y,480,FOOT_H,UI_COLOR_BG);
+        ui_fill_rect(0,FOOT_Y,480,1,UI_COLOR_LINE);
+        font_draw_box(10,247,460,1,"ANALOG: cell   LEFT/RIGHT: cursor   FACE BUTTONS: type",UI_COLOR_SUB,0);
+        font_draw_box(10,259,460,1,"L: numbers   R: shift   UP: delete   DOWN/START: search   SELECT: cancel",UI_COLOR_SUB,0);
+        ui_present();sceKernelDelayThread(16000);
+    }
+    return 0;
+}
+
+int ui_text_input(const char *title,char *buf,size_t cap){
+    if(title && !strcmp(title,"SEARCH")){
+        int mode=settings_search_input();
+        if(mode==1)return ui_text_input_sony(title,buf,cap);
+        if(mode==2)return ui_text_input_danzeff(title,buf,cap);
+    }
+    return ui_text_input_current(title,buf,cap);
+}
+
 int ui_pick_list(const char *title,const char *hint,const char *const *labels,int count){return ui_pick_list_at(title,hint,labels,count,0);}
 int ui_pick_list_at(const char *title,const char *hint,const char *const *labels,int count,int start){
     enum{ROW_H=14,TOP=32,VISIBLE=14};
@@ -836,6 +1123,7 @@ int ui_pick_list_at(const char *title,const char *hint,const char *const *labels
 }
 
 
+/* page is zero-based so API page 1 is rendered without a misleading PAGE 2 badge. */
 void ui_home(const Gallery *g,int count,int selected,int page,const char *title){
     ui_clear(UI_COLOR_BG);
     font_draw(8,7,1,title?title:"GALLERIES",UI_COLOR_ALT);

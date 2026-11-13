@@ -50,21 +50,39 @@ void nh_log_page_error(const GalleryInfo *info, int page, const char *stage, con
     append_page_log(info,page,stage,detail);
 }
 
-static int load_thumb_url(Gallery *g, const char *url){
+static int load_thumb_url(Gallery *g, const char *url, const char *decode_note){
     unsigned char *data=NULL; size_t len=0; long s=0;
     if(!url || !*url) return 0;
     unsigned int t0=nh_ms();
     if(!http_get_to_memory(url,&data,&len,512*1024,&s)){nh_diag("THUMB gallery=%d download FAILED after %ums: %s",g->id,nh_ms()-t0,nh_last_error());return 0;}
     unsigned int t1=nh_ms();
+    ui_loading_note(decode_note && *decode_note ? decode_note : "Decoding image");
+    http_set_activity(decode_note && *decode_note ? decode_note : "Decoding thumbnail");
     int ok=image_load_memory(data,len,&g->thumb_pixels,&g->thumb_w,&g->thumb_h,96,96);
     nh_diag("THUMB gallery=%d download=%ums decode=%ums %s",g->id,t1-t0,nh_ms()-t1,ok?"ok":"DECODE FAILED");
     free(data); return ok;
 }
 
-static int load_thumb_exact(Gallery *g){
+static int load_thumb_exact(Gallery *g, const char *decode_note){
     if(!g || !g->thumb_url[0]) return 0;
-    if(load_thumb_url(g,g->thumb_url)) return 1;
+    if(load_thumb_url(g,g->thumb_url,decode_note)) return 1;
     return 0;
+}
+
+/* Only invoke this after an HTTP download failure. Decode failures remain
+ * decode failures; they are not mislabeled as Wi-Fi problems. */
+static int retry_thumb_after_network_error(Gallery *g,const char *initial_error){
+    char error[192];
+    snprintf(error,sizeof(error),"%s",initial_error?initial_error:"Network request failed");
+    for(;;){
+        char msg[320];
+        snprintf(msg,sizeof(msg),"Thumbnail download failed for gallery %d.\n%s\n\nRetry the thumbnail, go back, or reconnect Wi-Fi.",g?g->id:0,error);
+        if(!net_request_failure_choice(msg))return 0;
+        if(load_thumb_exact(g,"Decoding thumbnail retry"))return 1;
+        const char *e=nh_last_error();
+        if(!e||!strcmp(e,"unknown error"))return 0; /* download worked; decoder failed */
+        snprintf(error,sizeof(error),"%s",e);
+    }
 }
 
 
@@ -111,25 +129,39 @@ static void log_thumb_failure(const Gallery *g) {
 
 void nh_load_thumbs(Gallery *out,int count){
     unsigned int tl=nh_ms();
-    if (!out || count <= 0) return;
+    if (!out || count <= 0 || !settings_load_thumbnails()) return;
     nh_diag("THUMBS begin count=%d",count);
     memprof_mark("thumbnail-batch-begin");
 
     /* Single images keep the established synchronous path. A batch gets one
      * PSP user thread and one independent curl easy handle per image. */
     if (count == 1 || count > MAX_GALLERIES) {
-        {int fetched=0;for (int i=0;i<count;i++) {
+        {int ready=0;for (int i=0;i<count;i++) {
             char act[64];
-            snprintf(act,sizeof(act),"Fetched %d/%d images",fetched,count);ui_loading_note(act);
-            snprintf(act,sizeof(act),"Thumbnail %d/%d",i+1,count);
+            snprintf(act,sizeof(act),"Downloading %d/%d",i+1,count);
+            ui_loading_note(act);
             http_set_activity(act);
-            if (!load_thumb_exact(&out[i])) {
+            {
+                char decode_act[48];
+                snprintf(decode_act,sizeof(decode_act),"Decoding %d/%d",i+1,count);
+                int ok=load_thumb_exact(&out[i],decode_act);
+                if(!ok && out[i].thumb_url[0]){
+                    const char *e=nh_last_error();
+                    if(e && strcmp(e,"unknown error")!=0)
+                        ok=retry_thumb_after_network_error(&out[i],e);
+                }
+                if (!ok) {
                 log_thumb_failure(&out[i]);
                 out[i].thumb_pixels=NULL;
                 out[i].thumb_w=out[i].thumb_h=0;
-            } else fetched++;
+            } else {
+                ready++;
+                snprintf(act,sizeof(act),"Ready %d/%d images",ready,count);
+                ui_loading_note(act);
+                }
+            }
         }
-        {char act[64];snprintf(act,sizeof(act),"Fetched %d/%d images",fetched,count);ui_loading_note(act);}}
+        {char act[64];snprintf(act,sizeof(act),"Ready %d/%d images",ready,count);ui_loading_note(act);}}
         nh_diag("THUMBS done count=%d total=%ums mode=serial",count,nh_ms()-tl);
     memprof_mark("thumbnail-batch-complete-serial");
         return;
@@ -180,12 +212,100 @@ void nh_load_thumbs(Gallery *out,int count){
             }
         }
 
-        /* Report completed downloads as workers finish, not only after the
-         * slowest request has joined. */
-        { int shown=-1, active=0, finished=0; for(int i=0;i<count;i++)if(started[i])active++;
-          while(finished<active){int done=0;finished=0;for(int i=0;i<count;i++)if(started[i]&&jobs[i].done){finished++;if(jobs[i].ok)done++;}if(done!=shown){char act[64];snprintf(act,sizeof(act),"Fetched %d/%d images",done,count);ui_loading_note(act);shown=done;}sceKernelDelayThread(50000);} }
-        /* Join every started downloader before decoding or using the shared
-         * legacy CURL handle for any thread-creation fallback. */
+        /* Decode each response as soon as its downloader finishes. Downloads
+         * continue on their own PSP threads while the main CPU decodes the
+         * already-arrived image; a slow fourth request no longer holds the
+         * first three images hostage. Image decoder state remains main-thread
+         * only, and each response buffer is freed immediately after decode. */
+        {
+            int active=0, finished=0, downloaded=0, decoded=0, ready=0;
+            int decode_clock_started=0;
+            int processed[MAX_GALLERIES];
+            int last_waiting=-1;
+            memset(processed,0,sizeof(processed));
+            for(int i=0;i<count;i++) if(started[i]) active++;
+            {
+                char act[64];
+                snprintf(act,sizeof(act),"Downloading 0/%d",count);
+                ui_loading_note(act);
+            }
+            /* Keep the lower clock during pure network wait. Raise to 333 MHz
+             * immediately before the first decode, hold it across the rest of
+             * this batch, and restore it once after the last decode. */
+            while(finished<active){
+                int newly_finished=0;
+                finished=0;
+                for(int i=0;i<count;i++)
+                    if(started[i] && jobs[i].done) finished++;
+                downloaded=finished;
+                for(int i=0;i<count;i++){
+                    ThumbDownloadJob *job=&jobs[i];
+                    if(!started[i] || !job->done) continue;
+                    if(!processed[i]){
+                        unsigned int dt;
+                        int ok=0;
+                        processed[i]=1;
+                        ++newly_finished;
+                        if(job->ok && job->data && job->len){
+                            char act[64];
+                            snprintf(act,sizeof(act),"Decoding %d/%d",decoded+1,downloaded);
+                            ui_loading_note(act);
+                            http_set_activity(act);
+                            if(!decode_clock_started){
+                                image_decode_batch_begin();
+                                decode_clock_started=1;
+                            }
+                            nh_diag("THUMB PIPE gallery=%d decode-start while %d other downloads active",
+                                    out[i].id, active - finished);
+                            dt=nh_ms();
+                            ok=image_load_memory(job->data,job->len,
+                                                 &out[i].thumb_pixels,&out[i].thumb_w,
+                                                 &out[i].thumb_h,96,96);
+                            ++decoded;
+                            nh_diag("THUMB gallery=%d download=%ums decode=%ums bytes=%lu %s",
+                                    out[i].id,job->download_ms,nh_ms()-dt,
+                                    (unsigned long)job->len,ok?"ok":"DECODE FAILED");
+                            if(!ok){
+                                char detail[192];
+                                snprintf(detail,sizeof(detail),"thumbnail decoder failed: %s",image_last_error());
+                                append_context("thumbnail-decode",out[i].id,0,detail);
+                            }
+                        }else{
+                            nh_diag("THUMB gallery=%d download FAILED curl=%d http=%ld: %s",
+                                    out[i].id,job->curl_code,job->status,
+                                    job->error[0]?job->error:"unknown error");
+                            ui_loading_note("Thumbnail download failed");
+                        }
+                        free(job->data);
+                        job->data=NULL;
+                        if(ok) ++ready;
+                        else{
+                            log_thumb_failure(&out[i]);
+                            out[i].thumb_pixels=NULL;
+                            out[i].thumb_w=out[i].thumb_h=0;
+                        }
+                        {
+                            char act[64];
+                            snprintf(act,sizeof(act),"Fetched %d/%d  Decoded %d/%d  Ready %d/%d",
+                                     downloaded,count,decoded,count,ready,count);
+                            ui_loading_note(act);
+                        }
+                    }
+                }
+                if(newly_finished) last_waiting=finished;
+                if(finished<active && !newly_finished){
+                    if(finished!=last_waiting){
+                        char act[48];
+                        snprintf(act,sizeof(act),"Downloading %d/%d",finished,count);
+                        ui_loading_note(act);
+                        last_waiting=finished;
+                    }
+                    sceKernelDelayThread(10000);
+                }
+            }
+        }
+        /* Join all download workers after their response buffers have been
+         * consumed. This also completes any worker-side curl cleanup. */
         for (int i=0;i<count;i++) {
             if (!started[i]) continue;
             {
@@ -198,46 +318,51 @@ void nh_load_thumbs(Gallery *out,int count){
             sceKernelDeleteThread(tids[i]);
             if (jobs[i].fallback_worked) fallback_preferred = 1;
         }
-        ui_free_memory_probe_resume();
-        {int fetched=0;char act[64];for(int i=0;i<count;i++)if(started[i]&&jobs[i].ok)fetched++;snprintf(act,sizeof(act),"Fetched %d/%d images",fetched,count);ui_loading_note(act);}
         if (fallback_preferred) http_note_fallback_success();
 
-        /* The image decoders and Gallery state remain main-thread-only. */
-        for (int i=0;i<count;i++) {
-            unsigned int dt;
-            int ok = 0;
-            if (!started[i]) {
-                char act[48];
-                snprintf(act,sizeof(act),"Thumbnail %d/%d (serial fallback)",i+1,count);
+        /* Only failed thread creation/start is retried through the existing
+         * serial downloader. This is an explicit scheduling path, not a retry
+         * for decoder or GU failures. */
+        for(int i=0;i<count;i++){
+            if(started[i]) continue;
+            {
+                char act[64];
+                int ok;
+                snprintf(act,sizeof(act),"Downloading %d/%d",i+1,count);
+                ui_loading_note(act);
                 http_set_activity(act);
-                ok = load_thumb_exact(&out[i]);
-                if (!ok) log_thumb_failure(&out[i]);
-                continue;
-            }
-            if (jobs[i].ok && jobs[i].data && jobs[i].len) {
-                dt = nh_ms();
-                ok = image_load_memory(jobs[i].data,jobs[i].len,
-                                       &out[i].thumb_pixels,&out[i].thumb_w,
-                                       &out[i].thumb_h,96,96);
-                nh_diag("THUMB gallery=%d parallel_download=%ums decode=%ums bytes=%lu %s",
-                        out[i].id,jobs[i].download_ms,nh_ms()-dt,
-                        (unsigned long)jobs[i].len,ok?"ok":"DECODE FAILED");
-                if (!ok) {
-                    char detail[192];
-                    snprintf(detail,sizeof(detail),"parallel decoder failed: %s",image_last_error());
-                    append_context("thumbnail-decode",out[i].id,0,detail);
+                image_decode_batch_begin();
+                {
+                    char decode_act[48];
+                    snprintf(decode_act,sizeof(decode_act),"Decoding %d/%d",i+1,count);
+                    ok=load_thumb_exact(&out[i],decode_act);
                 }
-            } else {
-                nh_diag("THUMB gallery=%d parallel download FAILED curl=%d http=%ld: %s",
-                        out[i].id,jobs[i].curl_code,jobs[i].status,
-                        jobs[i].error[0]?jobs[i].error:"unknown error");
+                if(!ok && out[i].thumb_url[0]){
+                    const char *e=nh_last_error();
+                    if(e && strcmp(e,"unknown error")!=0)
+                        ok=retry_thumb_after_network_error(&out[i],e);
+                }
+                if(!ok){
+                    log_thumb_failure(&out[i]);
+                    out[i].thumb_pixels=NULL;
+                    out[i].thumb_w=out[i].thumb_h=0;
+                }
+                else{
+                    int ready=0;
+                    for(int j=0;j<count;j++) if(out[j].thumb_pixels) ready++;
+                    snprintf(act,sizeof(act),"Ready %d/%d images",ready,count);
+                    ui_loading_note(act);
+                }
             }
-            free(jobs[i].data);
-            jobs[i].data = NULL;
-            if (!ok) {
-                log_thumb_failure(&out[i]);
-                out[i].thumb_pixels=NULL;
-                out[i].thumb_w=out[i].thumb_h=0;
+        }
+        image_decode_batch_end();
+        ui_free_memory_probe_resume();
+        for(int i=0;i<count;i++){
+            if(started[i] && !jobs[i].ok && out[i].thumb_url[0]){
+                if(retry_thumb_after_network_error(&out[i],jobs[i].error)){
+                    int ready=0;for(int j=0;j<count;j++)if(out[j].thumb_pixels)ready++;
+                    char act[64];snprintf(act,sizeof(act),"Ready %d/%d images",ready,count);ui_loading_note(act);
+                }
             }
         }
     }
@@ -390,9 +515,15 @@ int nh_fetch_favorite(int id,Gallery *out){
     out->media_id=info->media_id;
     snprintf(out->title,sizeof(out->title),"%s",info->title[0]?info->title:"Gallery");
     unsigned char *d=NULL;size_t l=0;
-    if(nh_download_cover_memory(info,&d,&l)){
-        image_load_memory(d,l,&out->thumb_pixels,&out->thumb_w,&out->thumb_h,96,96);
-        free(d);
+    if(settings_load_thumbnails()){
+        for(;;){
+            if(nh_download_cover_memory(info,&d,&l)){
+                image_load_memory(d,l,&out->thumb_pixels,&out->thumb_w,&out->thumb_h,96,96);
+                free(d);d=NULL;break;
+            }
+            char msg[300];snprintf(msg,sizeof(msg),"Cover thumbnail for favorite %d failed.\n%s\n\nRetry, go back, or reconnect Wi-Fi.",id,nh_last_error());
+            if(!net_request_failure_choice(msg))break;
+        }
     }
     free(info);
     return 1;
