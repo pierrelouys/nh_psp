@@ -14,7 +14,7 @@ OBJS = src/main.o src/http.o src/nh.o src/json.o src/ui.o src/font.o src/naga10_
 
 INCDIR = src
 CFLAGS = -O2 -G0 -Wall -Wextra -std=c99 -fno-strict-aliasing -fno-builtin-malloc -fno-builtin-realloc -fno-builtin-free -MMD -MP
-LIBS = -lpspgu -lpspjpeg -lpsputility -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -ljpeg -lpng -lgif -lz -lm -lpsprtc -lpsppower
+LIBS = -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -ljpeg -lpng -lgif -lz -lm -lpspgu -lpspjpeg -lpsppower
 
 ifeq ($(PSPLINK),1)
 TARGET = nhpsp-psplink
