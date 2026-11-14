@@ -26,6 +26,10 @@ The reader initially displays the page thumbnail, automatically scaled to fit th
 
 **L/R** previous/next page, **Cross** load full-size, hold **Square** with **UP/DOWN** to zoom (use LEFT/RIGHT in Tate mode), D-pad/analog to pan, **Triangle** back.
 
+## WebP decoding speed
+
+Lossy WebP is decoded by `src/vp8fast.c` (PSP-tuned, bit-exact with libwebp) straight to YUV and resized as planes; tiny-webp is the fallback. See `docs/WEBP-SPEED.md`.
+
 ## Build
 
 `make` builds `EBOOT.PBP` (needs PSPDEV). The GitHub Actions workflow does the same and packages the Memory Stick layout.

@@ -10,6 +10,8 @@
 #include <pspjpeg.h>
 #include <psputility_avmodules.h>
 #include "../third_party/tiny_webp.h"
+#include "vp8fast.h"
+#include "imgscale.h"
 
 typedef struct { const unsigned char *p; size_t len, pos; } PngMem;
 
@@ -18,6 +20,7 @@ typedef struct {
     int *start;
     int *count;
     int16_t *weights; /* signed Q14 Lanczos-3 coefficients */
+    size_t *off;      /* start of each output sample's weights */
     size_t total;
 } ImageAxis;
 
@@ -29,6 +32,8 @@ typedef struct {
     uint16_t *horizontal;     /* one horizontally-filtered RGBA row, Q8 */
     int32_t *vertical;        /* eight in-flight output rows, Q8 * Q14 */
     int row_id[8];
+    int slot_opaque[8];
+    int y_cursor;
     ImageAxis x_axis, y_axis;
 } ImageSink;
 
@@ -56,6 +61,7 @@ typedef struct {
 
 static void image_clock_boost_begin(ImageClockBoost *clock) {
     int rc;
+    static int logged_unreachable;
     if (!clock) return;
     memset(clock, 0, sizeof(*clock));
     clock->cpu = scePowerGetCpuClockFrequency();
@@ -63,8 +69,28 @@ static void image_clock_boost_begin(ImageClockBoost *clock) {
     if (clock->cpu <= 0 || clock->bus <= 0) return;
     if (clock->cpu >= 333 && clock->bus >= 166) return;
     rc = scePowerSetClockFrequency(333, 333, 166);
-    if (rc == 0) clock->active = 1;
-    else nh_diag("image decode could not request 333/333/166 MHz: 0x%08X", (unsigned int)rc);
+    /* The call can report success while the clock stays put (seen in the
+     * PSPLink logs: 222/111 before and after). Read the clock back and, if it
+     * did not move, try the individual setters before giving up. */
+    if (rc == 0 && scePowerGetCpuClockFrequency() >= 330) {
+        clock->active = 1;
+        return;
+    }
+    {
+        int rc_cpu = scePowerSetCpuClockFrequency(333);
+        int rc_bus = scePowerSetBusClockFrequency(166);
+        if (scePowerGetCpuClockFrequency() > clock->cpu) {
+            clock->active = 1;
+            return;
+        }
+        if (!logged_unreachable) {
+            logged_unreachable = 1;
+            nh_diag("image decode: 333 MHz NOT reached (setClock=0x%08X cpu=0x%08X bus=0x%08X now=%d/%d). "
+                    "Check XMB Power Save setting / PSPLink; decode runs at the current clock.",
+                    (unsigned int)rc, (unsigned int)rc_cpu, (unsigned int)rc_bus,
+                    scePowerGetCpuClockFrequency(), scePowerGetBusClockFrequency());
+        }
+    }
 }
 
 static void image_clock_boost_end(ImageClockBoost *clock) {
@@ -90,9 +116,9 @@ void image_decode_batch_begin(void) {
     if (!g_image_batch_scope) {
         image_clock_boost_begin(&g_image_batch_clock);
         g_image_batch_scope = 1;
-        if (g_image_batch_clock.active)
-            nh_diag("IMAGE batch clock boosted cpu=%d bus=%d",
-                    scePowerGetCpuClockFrequency(), scePowerGetBusClockFrequency());
+        nh_diag("IMAGE batch clock %s cpu=%d bus=%d",
+                g_image_batch_clock.active ? "boosted" : "unchanged",
+                scePowerGetCpuClockFrequency(), scePowerGetBusClockFrequency());
     }
 }
 
@@ -274,6 +300,7 @@ static void image_axis_dispose(ImageAxis *axis) {
     free(axis->start);
     free(axis->count);
     free(axis->weights);
+    free(axis->off);
     memset(axis, 0, sizeof(*axis));
 }
 
@@ -289,13 +316,15 @@ static int image_axis_init(ImageAxis *axis, int source_size, int dest_size) {
     axis->dest_size = dest_size;
     axis->start = (int *)malloc((size_t)dest_size * sizeof(int));
     axis->count = (int *)malloc((size_t)dest_size * sizeof(int));
-    if (!axis->start || !axis->count) goto fail;
+    axis->off = (size_t *)malloc((size_t)dest_size * sizeof(size_t));
+    if (!axis->start || !axis->count || !axis->off) goto fail;
     if (source_size == dest_size) {
         axis->weights = (int16_t *)malloc((size_t)dest_size * sizeof(int16_t));
         if (!axis->weights) goto fail;
         for (int d = 0; d < dest_size; ++d) {
             axis->start[d] = d;
             axis->count[d] = 1;
+            axis->off[d] = (size_t)d;
             axis->weights[d] = IMAGE_FILTER_ONE;
         }
         axis->total = (size_t)dest_size;
@@ -317,6 +346,7 @@ static int image_axis_init(ImageAxis *axis, int source_size, int dest_size) {
         }
         axis->start[d] = first;
         axis->count[d] = last - first + 1;
+        axis->off[d] = total;
         if (total > (size_t)-1 - (size_t)axis->count[d]) goto fail;
         total += (size_t)axis->count[d];
     }
@@ -382,29 +412,44 @@ static void image_sink_flush_row(ImageSink *sink, int slot) {
     if (row < 0) return;
     int32_t *accum = sink->vertical + (size_t)slot * (size_t)sink->output_w * 4U;
     uint32_t *out = sink->pixels + (size_t)row * (size_t)sink->output_w;
-    for (int x = 0; x < sink->output_w; ++x) {
-        int64_t q[4];
-        unsigned int a, r, g, b;
-        for (int c = 0; c < 4; ++c) {
-            int64_t v = accum[(size_t)x * 4U + (size_t)c];
-            q[c] = v >= 0 ? (v + IMAGE_FILTER_ONE / 2) / IMAGE_FILTER_ONE
-                          : (v - IMAGE_FILTER_ONE / 2) / IMAGE_FILTER_ONE;
-            if (q[c] < 0) q[c] = 0;
-            if (q[c] > 65280) q[c] = 65280;
+    if (sink->slot_opaque[slot]) {
+        /* Every contributing row was fully opaque: no un-premultiply and no
+         * division (alpha is exactly 255 after the weights are normalised). */
+        for (int x = 0; x < sink->output_w; ++x) {
+            unsigned int c[3];
+            for (int k = 0; k < 3; ++k) {
+                int32_t v = (accum[(size_t)x * 4U + (size_t)k] + IMAGE_FILTER_ONE / 2) >> 14;
+                if (v < 0) v = 0;
+                if (v > 65280) v = 65280;
+                c[k] = (unsigned int)(v + 128) >> 8;
+                if (c[k] > 255U) c[k] = 255U;
+            }
+            out[x] = image_pack_pixel(c[0], c[1], c[2], 255U);
         }
-        a = (unsigned int)((q[3] + 128) / 256);
-        if (q[3] > 0) {
-            r = (unsigned int)((q[0] * 255 + q[3] / 2) / q[3]);
-            g = (unsigned int)((q[1] * 255 + q[3] / 2) / q[3]);
-            b = (unsigned int)((q[2] * 255 + q[3] / 2) / q[3]);
-        } else {
-            r = g = b = 0;
+    } else {
+        for (int x = 0; x < sink->output_w; ++x) {
+            int32_t q[4];
+            unsigned int a, r, g, b;
+            for (int c = 0; c < 4; ++c) {
+                int32_t v = (accum[(size_t)x * 4U + (size_t)c] + IMAGE_FILTER_ONE / 2) >> 14;
+                if (v < 0) v = 0;
+                if (v > 65280) v = 65280;
+                q[c] = v;
+            }
+            a = (unsigned int)((q[3] + 128) / 256);
+            if (q[3] > 0) {
+                r = (unsigned int)((q[0] * 255 + q[3] / 2) / q[3]);
+                g = (unsigned int)((q[1] * 255 + q[3] / 2) / q[3]);
+                b = (unsigned int)((q[2] * 255 + q[3] / 2) / q[3]);
+            } else {
+                r = g = b = 0;
+            }
+            if (r > 255U) r = 255U;
+            if (g > 255U) g = 255U;
+            if (b > 255U) b = 255U;
+            if (a > 255U) a = 255U;
+            out[x] = image_pack_pixel(r, g, b, a);
         }
-        if (r > 255U) r = 255U;
-        if (g > 255U) g = 255U;
-        if (b > 255U) b = 255U;
-        if (a > 255U) a = 255U;
-        out[x] = image_pack_pixel(r, g, b, a);
     }
     memset(accum, 0, (size_t)sink->output_w * 4U * sizeof(int32_t));
     sink->row_id[slot] = -1;
@@ -412,59 +457,100 @@ static void image_sink_flush_row(ImageSink *sink, int slot) {
 
 static void image_sink_process_row(ImageSink *sink, int sy) {
     size_t base = 0;
-    /* Horizontal pass: premultiply alpha, apply widened Lanczos-3, and keep
-     * Q8 precision for the vertical pass. */
-    for (int dx = 0; dx < sink->output_w; ++dx) {
-        int start = sink->x_axis.start[dx];
-        int count = sink->x_axis.count[dx];
-        int64_t sums[4] = {0, 0, 0, 0};
-        for (int j = 0; j < count; ++j) {
-            uint32_t p = sink->source_row[start + j];
-            unsigned int r = p & 255U;
-            unsigned int g = (p >> 8) & 255U;
-            unsigned int b = (p >> 16) & 255U;
-            unsigned int a = (p >> 24) & 255U;
-            int weight = sink->x_axis.weights[base + (size_t)j];
-            sums[0] += (int64_t)((r * a + 127U) / 255U) * weight;
-            sums[1] += (int64_t)((g * a + 127U) / 255U) * weight;
-            sums[2] += (int64_t)((b * a + 127U) / 255U) * weight;
-            sums[3] += (int64_t)a * weight;
-        }
-        for (int c = 0; c < 4; ++c) {
-            int64_t q = sums[c] >= 0 ? (sums[c] + 32) / 64 : (sums[c] - 32) / 64;
-            if (q < 0) q = 0;
-            if (q > 65280) q = 65280;
-            sink->horizontal[(size_t)dx * 4U + (size_t)c] = (uint16_t)q;
-        }
-        base += (size_t)count;
-    }
+    int opaque = 1;
+    for (int i = 0; i < sink->source_w; ++i)
+        if ((sink->source_row[i] >> 24) != 255U) { opaque = 0; break; }
 
-    /* Vertical pass streams source rows into an eight-row ring. Lanczos-3's
-     * support spans at most seven destination rows, so no full intermediate
-     * image is needed. Completed rows are emitted as soon as their final tap
-     * has arrived. */
-    base = 0;
-    for (int dy = 0; dy < sink->output_h; ++dy) {
-        int first = sink->y_axis.start[dy];
-        int count = sink->y_axis.count[dy];
-        if (sy >= first && sy < first + count) {
-            int slot = dy % IMAGE_FILTER_RING;
-            if (sink->row_id[slot] != dy) {
-                if (sink->row_id[slot] >= 0) image_sink_flush_row(sink, slot);
-                memset(sink->vertical + (size_t)slot * (size_t)sink->output_w * 4U,
-                       0, (size_t)sink->output_w * 4U * sizeof(int32_t));
-                sink->row_id[slot] = dy;
+    /* Horizontal pass in plain int32 (8-bit * Q14 weights fit comfortably).
+     * Opaque rows skip the premultiply and its per-tap divisions entirely. */
+    if (opaque) {
+        for (int dx = 0; dx < sink->output_w; ++dx) {
+            const uint32_t *px = sink->source_row + sink->x_axis.start[dx];
+            const int16_t *wt = sink->x_axis.weights + base;
+            int count = sink->x_axis.count[dx];
+            int32_t sr = 0, sg = 0, sb = 0;
+            for (int j = 0; j < count; ++j) {
+                uint32_t p = px[j];
+                int w = wt[j];
+                sr += (int32_t)(p & 255U) * w;
+                sg += (int32_t)((p >> 8) & 255U) * w;
+                sb += (int32_t)((p >> 16) & 255U) * w;
             }
             {
-                int weight = sink->y_axis.weights[base + (size_t)(sy - first)];
-                int32_t *accum = sink->vertical + (size_t)slot * (size_t)sink->output_w * 4U;
-                for (int x = 0; x < sink->output_w * 4; ++x)
-                    accum[x] += (int32_t)sink->horizontal[x] * weight;
+                int32_t v[3] = {sr, sg, sb};
+                for (int c = 0; c < 3; ++c) {
+                    int32_t q = (v[c] + 32) >> 6;
+                    if (q < 0) q = 0;
+                    if (q > 65280) q = 65280;
+                    sink->horizontal[(size_t)dx * 4U + (size_t)c] = (uint16_t)q;
+                }
+                sink->horizontal[(size_t)dx * 4U + 3U] = 65280U;
             }
-            if (sy == first + count - 1) image_sink_flush_row(sink, slot);
+            base += (size_t)count;
         }
-        base += (size_t)count;
+    } else {
+        for (int dx = 0; dx < sink->output_w; ++dx) {
+            int start = sink->x_axis.start[dx];
+            int count = sink->x_axis.count[dx];
+            int32_t sums[4] = {0, 0, 0, 0};
+            for (int j = 0; j < count; ++j) {
+                uint32_t p = sink->source_row[start + j];
+                unsigned int r = p & 255U;
+                unsigned int g = (p >> 8) & 255U;
+                unsigned int b = (p >> 16) & 255U;
+                unsigned int a = (p >> 24) & 255U;
+                int weight = sink->x_axis.weights[base + (size_t)j];
+                sums[0] += (int32_t)((r * a + 127U) / 255U) * weight;
+                sums[1] += (int32_t)((g * a + 127U) / 255U) * weight;
+                sums[2] += (int32_t)((b * a + 127U) / 255U) * weight;
+                sums[3] += (int32_t)a * weight;
+            }
+            for (int c = 0; c < 4; ++c) {
+                int32_t q = (sums[c] + 32) >> 6;
+                if (q < 0) q = 0;
+                if (q > 65280) q = 65280;
+                sink->horizontal[(size_t)dx * 4U + (size_t)c] = (uint16_t)q;
+            }
+            base += (size_t)count;
+        }
     }
+
+    /* Vertical pass streams source rows into an eight-row ring; only the
+     * output rows this source row touches are visited. */
+    base = 0;
+    {
+        int dy = sink->y_cursor;
+        /* y_cursor trails the first output row whose support has not ended */
+        while (dy < sink->output_h &&
+               sink->y_axis.start[dy] + sink->y_axis.count[dy] - 1 < sy) ++dy;
+        sink->y_cursor = dy;
+        base = sink->y_axis.off ? sink->y_axis.off[dy < sink->output_h ? dy : 0] : 0;
+        for (; dy < sink->output_h; ++dy) {
+            int first = sink->y_axis.start[dy];
+            int count = sink->y_axis.count[dy];
+            if (first > sy) break;
+            if (sy < first + count) {
+                int slot = dy % IMAGE_FILTER_RING;
+                if (sink->row_id[slot] != dy) {
+                    if (sink->row_id[slot] >= 0) image_sink_flush_row(sink, slot);
+                    memset(sink->vertical + (size_t)slot * (size_t)sink->output_w * 4U,
+                           0, (size_t)sink->output_w * 4U * sizeof(int32_t));
+                    sink->row_id[slot] = dy;
+                    sink->slot_opaque[slot] = 1;
+                }
+                if (!opaque) sink->slot_opaque[slot] = 0;
+                {
+                    int weight = sink->y_axis.weights[sink->y_axis.off[dy] + (size_t)(sy - first)];
+                    int32_t *accum = sink->vertical + (size_t)slot * (size_t)sink->output_w * 4U;
+                    const uint16_t *hz = sink->horizontal;
+                    int n = sink->output_w * 4;
+                    for (int x = 0; x < n; ++x) accum[x] += (int32_t)hz[x] * weight;
+                }
+                if (sy == first + count - 1) image_sink_flush_row(sink, slot);
+            }
+        }
+    }
+    (void)base;
 }
 
 static int image_sink_init(ImageSink *sink, int source_w, int source_h,
@@ -845,14 +931,10 @@ static int load_png_mem(const unsigned char *data, size_t len,
     return 1;
 }
 
-static void image_webp_rgba_to_native_inplace(unsigned char *rgba, size_t count) {
-    uint32_t *out = (uint32_t *)rgba;
-    for (size_t i = 0; i < count; ++i) {
-        unsigned char *q = rgba + i * 4U;
-        unsigned int r = q[0], g = q[1], b = q[2], a = q[3];
-        out[i] = image_pack_pixel(r, g, b, a);
-    }
-}
+/* tiny-webp's RGBA output is the bytes R,G,B,A in memory, which on the
+ * little-endian PSP already is the 0xAABBGGRR word image_pack_pixel() builds.
+ * The old in-place "conversion" pass rewrote every pixel with the identical
+ * value (a full extra read+write over the image), so it is gone. */
 
 /* Average a rectangular region of a single-channel plane. Tiny WebP
  * thumbnails are reduced as YUV before RGB conversion: this avoids converting
@@ -1013,6 +1095,87 @@ static int image_webp_rgba_box_thumbnail(unsigned char *rgba,
     return 1;
 }
 
+/* Primary WebP route: vp8fast (src/vp8fast.c) decodes to Y/U/V only; output is
+ * produced straight from those planes (no RGBA intermediate, no un-needed
+ * loop filter when the result is shrunk a lot). Returns 1 = done, 0 = hard
+ * failure (error set), -1 = not applicable / unsupported -> use tiny-webp. */
+static int load_webp_fast(const unsigned char *data, size_t len,
+                          uint32_t **pixels, int *outw, int *outh,
+                          int max_w, int max_h) {
+    Vp8WebpInfo info;
+    Vp8Frame f;
+    int tw = 0, th = 0, skip_lf, thumbnail;
+    unsigned int t0, codec_ms, resize_ms = 0;
+    uint32_t *out;
+    const char *path;
+
+    if (!vp8f_webp_info(data, len, &info)) return -1;
+    if (info.has_alpha || info.animated || info.lossless || !info.vp8) return -1;
+    if (info.width <= 0 || info.height <= 0 ||
+        (unsigned long long)info.width * (unsigned long long)info.height > IMAGE_MAX_PIXELS) {
+        image_set_error("WebP dimensions rejected: %dx%d", info.width, info.height);
+        return 0;
+    }
+    thumbnail = (max_w > 0 && max_h > 0 && max_w <= 96 && max_h <= 96);
+    image_target_size(info.width, info.height, max_w, max_h, &tw, &th);
+    /* Deblocking is invisible after a >=3x reduction (and in thumbnails). */
+    skip_lf = thumbnail || (info.width >= 3 * tw && info.height >= 3 * th);
+
+    t0 = nh_ms();
+    if (!vp8f_decode(info.vp8, info.vp8_size, skip_lf, &f)) {
+        const char *e = vp8f_error();
+        if (strstr(e, "allocation failed")) {
+            image_set_error("WebP %s", e);
+            return 0;
+        }
+        nh_diag("WEBP vp8fast declined (%s); using tiny-webp", e);
+        return -1;
+    }
+    codec_ms = nh_ms() - t0;
+    image_target_size(f.width, f.height, max_w, max_h, &tw, &th);
+    t0 = nh_ms();
+    out = (uint32_t *)malloc((size_t)tw * (size_t)th * sizeof(uint32_t));
+    if (!out) {
+        vp8f_free(&f);
+        image_set_error("WebP output allocation failed: %dx%d", tw, th);
+        return 0;
+    }
+    if (tw == f.width && th == f.height) {
+        vp8f_to_native(&f, 0, f.height, out, tw);
+        path = "VP8FAST-native";
+    } else {
+        int cw = (f.width + 1) / 2, ch = (f.height + 1) / 2;
+        size_t plane = (size_t)tw * (size_t)th;
+        uint8_t *planes = (uint8_t *)malloc(plane * 3U);
+        int ok = planes != NULL;
+        if (ok) ok = imgscale_plane(f.y, f.y_stride, f.width, f.height, planes, tw, tw, th, IMGSCALE_AUTO) &&
+                     imgscale_plane(f.u, f.uv_stride, cw, ch, planes + plane, tw, tw, th, IMGSCALE_AUTO) &&
+                     imgscale_plane(f.v, f.uv_stride, cw, ch, planes + 2 * plane, tw, tw, th, IMGSCALE_AUTO);
+        vp8f_free(&f);
+        if (!ok) {
+            free(planes);
+            free(out);
+            image_set_error("WebP resize workspace allocation failed");
+            return 0;
+        }
+        for (int y = 0; y < th; ++y)
+            vp8f_yuv444_row_to_native(planes + (size_t)y * tw, planes + plane + (size_t)y * tw,
+                                      planes + 2 * plane + (size_t)y * tw,
+                                      out + (size_t)y * tw, tw);
+        free(planes);
+        path = (info.width >= 3 * tw && info.height >= 3 * th) ? "VP8FAST-YUV-box" : "VP8FAST-YUV-lanczos";
+    }
+    vp8f_free(&f);
+    resize_ms = nh_ms() - t0;
+    nh_diag("WEBP stages codec=%ums resize=%ums src=%dx%d out=%dx%d path=%s loop-filter=%s",
+            codec_ms, resize_ms, info.width, info.height, tw, th, path, skip_lf ? "off" : "on");
+    if (pixels) *pixels = out; else free(out);
+    if (outw) *outw = tw;
+    if (outh) *outh = th;
+    g_image_error[0] = 0;
+    return 1;
+}
+
 static int load_webp_mem(const unsigned char *data, size_t len,
                          uint32_t **pixels, int *outw, int *outh,
                          int max_w, int max_h) {
@@ -1024,6 +1187,12 @@ static int load_webp_mem(const unsigned char *data, size_t len,
     int flags = 0;
 
     if (len < 16 || memcmp(data, "RIFF", 4) != 0 || memcmp(data + 8, "WEBP", 4) != 0) return 0;
+#ifndef NH_NO_VP8FAST
+    {
+        int fast = load_webp_fast(data, len, pixels, outw, outh, max_w, max_h);
+        if (fast >= 0) return fast;
+    }
+#endif
     info_t0 = nh_ms();
     if (!twp_get_info_from_memory((void *)data, (int)len, &w, &h, &lossless, &alpha)) {
         image_set_error("WebP header/info parse failed");
@@ -1101,7 +1270,6 @@ static int load_webp_mem(const unsigned char *data, size_t len,
         image_target_size(w, h, max_w, max_h, &target_w, &target_h);
         if (target_w == w && target_h == h) {
             uint32_t *out = (uint32_t *)decoded;
-            image_webp_rgba_to_native_inplace(decoded, (size_t)w * (size_t)h);
             if (pixels) *pixels = out;
             else free(out);
             if (outw) *outw = w;
