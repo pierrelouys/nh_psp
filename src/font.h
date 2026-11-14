@@ -10,7 +10,3 @@ int font_width(int scale,const char *s);
 int font_line_height(int scale);
 int font_ascent(int scale);
 void font_flush(uint32_t *draw_fb, int stride);
-/* 1.5x single-line text (ASCII), for key caps etc. Nearest-neighbour from the 5x11 glyphs. */
-void font_draw_big(int x,int y,const char *s,uint32_t color);
-int font_width_big(const char *s);
-int font_height_big(void);

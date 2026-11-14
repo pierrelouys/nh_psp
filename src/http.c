@@ -178,6 +178,51 @@ static void log_http_error(const char *url, CURLcode rc, long code, long os_errn
 static char g_activity[96];
 static unsigned int g_req_start_ms, g_last_tick_ms;
 
+/* ---- Triangle cancel ---------------------------------------------------------
+ * Uses the controller *latch* (presses since the last read), so a short tap
+ * between two progress callbacks is not lost. http_cancel_reset() drains it,
+ * which also means a Triangle that was pressed on the previous screen (to go
+ * back) cannot cancel the next one. */
+static volatile int g_cancel;
+static unsigned int g_cancel_poll_ms;
+
+void http_cancel_reset(void) {
+    SceCtrlLatch l;
+    g_cancel = 0;
+    g_cancel_poll_ms = 0;
+    sceCtrlReadLatch(&l);
+}
+int http_cancelled(void) { return g_cancel; }
+int http_cancel_poll(void) {            /* main thread only */
+    unsigned int now;
+    SceCtrlLatch l;
+    if (g_cancel) return 1;
+    now = (unsigned int)(sceKernelGetSystemTimeLow() / 1000u);
+    if (g_cancel_poll_ms && now - g_cancel_poll_ms < 20u) return 0;
+    g_cancel_poll_ms = now;
+    if (sceCtrlReadLatch(&l) >= 0 && (l.uiMake & PSP_CTRL_TRIANGLE)) {
+        g_cancel = 1;
+        nh_diag("CANCEL Triangle pressed: aborting the in-flight request");
+        ui_loading_note("Cancelling...");
+        return 1;
+    }
+    return 0;
+}
+int http_cancel_xferinfo_main(void *cp, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un) {
+    (void)cp; (void)dt; (void)dn; (void)ut; (void)un;
+    return http_cancel_poll();
+}
+int http_cancel_xferinfo_flag(void *cp, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un) {
+    (void)cp; (void)dt; (void)dn; (void)ut; (void)un;
+    return g_cancel ? 1 : 0;
+}
+
+/* Black-hole tracking: requests that never even completed the TCP handshake,
+ * in a row, on the main-thread path. Logged so the next diag.log shows whether
+ * the stack is wedged (see docs/CANCEL-AND-NET-RECOVERY.md). */
+static int g_blackholes;
+static unsigned int g_last_ok_ms;
+
 void http_set_activity(const char *what) {
     snprintf(g_activity, sizeof(g_activity), "%s", what ? what : "");
 }
@@ -185,6 +230,7 @@ void http_set_activity(const char *what) {
 static int xferinfo_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
                        curl_off_t ultotal, curl_off_t ulnow) {
     (void)clientp; (void)ultotal; (void)ulnow;
+    if (http_cancel_poll()) return 1;             /* non-zero aborts the transfer */
     unsigned int now = (unsigned int)(sceKernelGetSystemTimeLow() / 1000u);
     if (now - g_last_tick_ms < 80u) return 0;     /* ~12 redraws/s at most */
     g_last_tick_ms = now;
@@ -527,6 +573,7 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
     if (len) *len = 0;
     if (status) *status = 0;
     if (!g_curl || !data || !len) { set_error("HTTP is not initialized"); return 0; }
+    if (http_cancelled()) { g_last_rc = CURLE_ABORTED_BY_CALLBACK; set_error("Cancelled"); return 0; }
 
     MemSink sink; memset(&sink, 0, sizeof(sink)); sink.max_bytes = max_bytes;
     char errbuf[CURL_ERROR_SIZE]; memset(errbuf, 0, sizeof(errbuf));
@@ -597,6 +644,13 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
         if (rc == CURLE_OPERATION_TIMEDOUT) nh_diag("HTTP note  timed out: connect timeout is 15s, whole-transfer timeout 45s");
         if (rc != CURLE_OK && t_conn <= 0.0) nh_diag("HTTP note  never reached TCP connect (DNS failed, blocked, or no route) after %ums", wall);
         else if (rc != CURLE_OK && t_tls <= 0.0) nh_diag("HTTP note  TCP connected but TLS handshake did not complete");
+        if (rc != CURLE_OK && rc != CURLE_ABORTED_BY_CALLBACK && t_conn <= 0.0 && t_dns <= 0.05) {
+            /* name lookup was instant (pinned IP) yet TCP never completed */
+            g_blackholes++;
+            nh_diag("NETDIAG connect black-hole #%d in a row; last main-thread success %us ago", g_blackholes,
+                    g_last_ok_ms ? (nh_ms() - g_last_ok_ms) / 1000u : 0u);
+            net_log_state("at black-hole");
+        }
     }
     if (psp_resolve) curl_slist_free_all(psp_resolve);
     if (status) *status = code;
@@ -606,7 +660,7 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
             url?url:"",(int)rc,code,(unsigned long)sink.bytes,primary?primary:"",ctype?ctype:"",effective?effective:"",redirects,errbuf[0]?errbuf:"none");fclose(fp);}
     }
     if (rc != CURLE_OK) {
-        const char *e = errbuf[0] ? errbuf : curl_easy_strerror(rc);
+        const char *e = rc == CURLE_ABORTED_BY_CALLBACK ? "Cancelled" : errbuf[0] ? errbuf : curl_easy_strerror(rc);
         char tls_sum[200];
         log_http_error(url, rc, code, os_errno, e, primary);
         if (is_tls_error(rc)) {
@@ -622,6 +676,7 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
         free(sink.data); return 0;
     }
     *data = sink.data; *len = sink.bytes; g_error[0] = 0;
+    g_blackholes = 0; g_last_ok_ms = nh_ms();
     return 1;
 }
 
@@ -651,7 +706,7 @@ int http_get_to_memory(const char *url, unsigned char **data, size_t *len, size_
         if (data) *data = NULL;
         if (len) *len = 0;
         if (status) *status = 0;
-        set_error("No reachable route to the server");
+        set_error(http_cancelled() ? "Cancelled" : "No reachable route to the server");
     }
     if (ok && !r.system_dns) g_prefer_fallback = 1;
     route_flush();
@@ -714,6 +769,11 @@ static int parallel_get_once(const char *url, unsigned char **data, size_t *len,
         return 0;
     }
 
+    if (http_cancelled()) {
+        if (curl_code) *curl_code = (int)CURLE_ABORTED_BY_CALLBACK;
+        if (error && error_cap) snprintf(error, error_cap, "Cancelled");
+        return 0;
+    }
     easy = curl_easy_init();
     if (!easy) {
         if (error && error_cap) snprintf(error, error_cap, "curl_easy_init failed");
@@ -735,7 +795,10 @@ static int parallel_get_once(const char *url, unsigned char **data, size_t *len,
     curl_easy_setopt(easy, CURLOPT_FRESH_CONNECT, 1L);
     curl_easy_setopt(easy, CURLOPT_FORBID_REUSE, 1L);
     curl_easy_setopt(easy, CURLOPT_TCP_NODELAY, 1L);
-    curl_easy_setopt(easy, CURLOPT_NOPROGRESS, 1L);
+    /* Workers never touch the pad or the screen: the main thread latches
+     * Triangle into g_cancel and this callback only reads that flag. */
+    curl_easy_setopt(easy, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(easy, CURLOPT_XFERINFOFUNCTION, http_cancel_xferinfo_flag);
     curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, write_parallel_mem);
     curl_easy_setopt(easy, CURLOPT_WRITEDATA, &sink);
     curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, errbuf);
@@ -759,7 +822,7 @@ static int parallel_get_once(const char *url, unsigned char **data, size_t *len,
 
     if (rc != CURLE_OK) {
         if (error && error_cap)
-            snprintf(error, error_cap, "%s", errbuf[0] ? errbuf : curl_easy_strerror(rc));
+            snprintf(error, error_cap, "%s", rc == CURLE_ABORTED_BY_CALLBACK ? "Cancelled" : errbuf[0] ? errbuf : curl_easy_strerror(rc));
         free(sink.data);
         return 0;
     }

@@ -145,6 +145,22 @@ int http_tls_probe(const char *url, int verify, HttpInfo *info);
 double http_last_download_kbps(void);
 double http_current_download_kbps(void);
 const char *http_last_error(void);
+
+/* ---- Triangle = cancel the current loading screen ---------------------------
+ * ui_message() starts every loading screen and calls http_cancel_reset().
+ * While a transfer runs, libcurl's progress callback (and the thumbnail wait
+ * loop) polls the controller latch; a Triangle press sets the flag and aborts
+ * the in-flight request. The flag stays set (so the remaining requests of the
+ * same screen, e.g. other thumbnails, fail instantly) until the next screen.
+ * net_request_failure_choice() treats a cancel as "Back" without a menu. */
+void http_cancel_reset(void);     /* new screen: clear the flag, drop stale presses */
+int  http_cancel_poll(void);      /* MAIN THREAD ONLY: reads the pad; 1 = cancelled */
+int  http_cancelled(void);        /* flag only, any thread */
+int  http_cancel_xferinfo_main(void *cp, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un);
+int  http_cancel_xferinfo_flag(void *cp, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un); /* worker-safe */
+void net_log_state(const char *why);      /* apctl state / IP / gateway into diag.log */
+int  net_full_reset(void);                /* tear down and re-init the whole PSP inet stack */
+void route_reset_session(void);           /* forget per-session reachability after a stack reset */
 const char *nh_last_error(void);
 void nh_log_page_error(const GalleryInfo *info, int page, const char *stage, const char *detail);
 void nh_log_page_step(const GalleryInfo *info, int page, const char *stage, const char *detail);

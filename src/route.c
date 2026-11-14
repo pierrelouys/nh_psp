@@ -120,6 +120,8 @@ static int route_probe(const char *ip, long ms) {
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, ms);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);                       /* Triangle can abort the probe; */
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, http_cancel_xferinfo_flag); /* flag only: may run on a worker */
     rc = curl_easy_perform(c);
     curl_easy_cleanup(c);
     return rc == CURLE_OK;
@@ -173,9 +175,11 @@ static void doh_fill(int h) {
     unsigned int t0 = nh_ms();
     g_doh_done[h] = 1;
     g_doh_n[h] = 0;
-    for (int e = 0; e < 2 && !g_doh_n[h]; e++) {
+    for (int e = 0; e < 2 && !g_doh_n[h] && !http_cancelled(); e++) {
         for (int full = 0; full < 2; full++) {
-            CURL *c = curl_easy_init();
+            CURL *c;
+            if (http_cancelled()) break;
+            c = curl_easy_init();
             struct curl_slist *hdr;
             char url[96];
             long code = 0;
@@ -199,6 +203,8 @@ static void doh_fill(int h) {
             curl_easy_setopt(c, CURLOPT_CAPATH, NULL);
             curl_easy_setopt(c, CURLOPT_CAINFO, route_ca_path(full));
             curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, doh_write);
+            curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+            curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, http_cancel_xferinfo_main);   /* DoH is main-thread only */
             rc = curl_easy_perform(c);
             curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
             curl_easy_cleanup(c);
@@ -224,6 +230,7 @@ void route_iter_begin(RouteIter *it, int h, int main_thread) {
 int route_iter_next(RouteIter *it, Route *out) {
     int h = it->h;
     memset(out, 0, sizeof(*out));
+    if (http_cancelled()) return 0;          /* user cancelled: stop trying routes */
     if (h < 0 || h >= NH_HOSTS) {            /* not an nhentai host: PSP DNS, full trust */
         if (it->stage++) return 0;
         out->system_dns = 1;
@@ -278,6 +285,12 @@ void route_report(int h, const Route *r, int ok) {
     }
     if (r->full_trust && !g_full[h]) { g_full[h] = 1; g_dirty = 1; }
     g_sess_ok[h] = 1;
+}
+
+/* After net_full_reset(): the old reachability verdicts and the (possibly empty)
+ * DoH answers were learned on a stack that no longer exists. Probe again. */
+void route_reset_session(void) {
+    for (int i = 0; i < NH_HOSTS; i++) { g_sess_ok[i] = 0; g_doh_done[i] = 0; g_doh_n[i] = 0; }
 }
 
 /* Main thread, before a batch of worker threads: settle DoH / reachability

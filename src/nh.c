@@ -237,6 +237,7 @@ void nh_load_thumbs(Gallery *out,int count){
              * this batch, and restore it once after the last decode. */
             while(finished<active){
                 int newly_finished=0;
+                http_cancel_poll();     /* Triangle: workers see the flag and abort their transfers */
                 finished=0;
                 for(int i=0;i<count;i++)
                     if(started[i] && jobs[i].done) finished++;

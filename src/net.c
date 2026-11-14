@@ -46,6 +46,7 @@ int net_list_profiles(NetProfile *out, int max) {
 }
 
 void (*net_progress_cb)(int state, long secs) = NULL;
+static int g_cancelable;     /* Triangle aborts the Wi-Fi join (reconnect only, not the startup screen) */
 
 int net_connect_profile(int id) {
     int r, state = 0;
@@ -79,6 +80,12 @@ int net_connect_profile(int id) {
 
     for (int i = 0; i < 300; ++i) {            /* 30 s */
         if (!g_running) { snprintf(g_err, sizeof(g_err), "Cancelled"); return 0; }
+        if (g_cancelable && http_cancel_poll()) {
+            sceNetApctlDisconnect();
+            nh_diag("WIFI connect cancelled by user in state %d", state);
+            snprintf(g_err, sizeof(g_err), "Cancelled");
+            return 0;
+        }
         if ((r = sceNetApctlGetState(&state)) < 0) { set_err("Apctl state read failed", r); return 0; }
         if (state != prev) { nh_diag("WIFI state %d -> %d after %ums (previous state lasted %ums) signal=%d%%", prev, state, nh_ms() - t0, nh_ms() - last_change, net_signal_percent()); prev = state; last_change = nh_ms(); }
         if (state == 4) { nh_diag("WIFI got IP after %ums signal=%d%%", nh_ms() - t0, net_signal_percent()); return 1; }   /* got IP */
@@ -91,8 +98,51 @@ int net_connect_profile(int id) {
     return 0;
 }
 
+/* Logged on every black-holed request, so diag.log shows what the PSP itself
+ * believed at that moment (association, lease, gateway). */
+void net_log_state(const char *why) {
+    int st = -1, r;
+    union SceNetApctlInfo ip, gw;
+    memset(&ip, 0, sizeof(ip));
+    memset(&gw, 0, sizeof(gw));
+    r = sceNetApctlGetState(&st);
+    nh_diag("NETSTATE %s: apctl_state=%d (rc=0x%08X) ip=%s gateway=%s signal=%d%%",
+            why ? why : "", st, (unsigned)r,
+            sceNetApctlGetInfo(PSP_NET_APCTL_INFO_IP, &ip) >= 0 ? ip.ip : "?",
+            sceNetApctlGetInfo(PSP_NET_APCTL_INFO_GATEWAY, &gw) >= 0 ? gw.gateway : "?",
+            net_signal_percent());
+}
+
+/* Reconnecting Wi-Fi only cycles the access-point association (apctl). It never
+ * touched the PSP's inet stack, so any socket/pool state wedged in there
+ * survived every "Reconnect Wi-Fi" (the run in psplink/diag.log: association
+ * and IP fine, every TCP connect to every host still times out). Tear the
+ * whole stack down and bring it back up. Main thread only, and only while no
+ * download worker is running (all callers are after the workers are joined). */
+int net_full_reset(void) {
+    int r, state = 0;
+    nh_diag("NETRESET begin: Apctl down, sceNet* term, sceNet* init");
+    net_log_state("before reset");
+    sceNetApctlDisconnect();
+    for (int i = 0; i < 30; ++i) {
+        if (sceNetApctlGetState(&state) < 0 || state == 0) break;
+        sceKernelDelayThread(100000);
+    }
+    pspSdkInetTerm();
+    sceKernelDelayThread(500000);
+    if ((r = pspSdkInetInit()) < 0) {
+        set_err("Network re-init failed", r);
+        nh_diag("NETRESET FAILED: pspSdkInetInit rc=0x%08X", (unsigned)r);
+        return 0;
+    }
+    route_reset_session();
+    nh_diag("NETRESET done");
+    return 1;
+}
+
 int net_reconnect_last_profile(void) {
     if (g_last_profile_id <= 0) { snprintf(g_err,sizeof(g_err),"No previously selected Wi-Fi profile"); return 0; }
+    if (!net_full_reset()) return 0;
     return net_connect_profile(g_last_profile_id);
 }
 
@@ -113,24 +163,30 @@ int net_request_failure_choice(const char *message) {
     if (message) snprintf(current, sizeof(current), "%s", message);
     else snprintf(current, sizeof(current), "The network request failed.");
 
+    /* Triangle on the loading screen: the user already chose; no menu. */
+    if (http_cancelled()) { nh_diag("CANCEL request cancelled by user; going back without the failure menu"); return 0; }
+
     for (;;) {
         int choice;
         if (!g_running) return 0;
         choice = ui_network_error_choice(current);
         if (choice == 0) return 0; /* Back */
-        if (choice == 1) return 1; /* Retry request */
+        if (choice == 1) { http_cancel_reset(); return 1; } /* Retry request */
 
         ui_message("WI-FI", "Reconnecting to the saved Wi-Fi profile...");
         {
             void (*previous_progress)(int, long) = net_progress_cb;
             int connected;
             net_progress_cb = reconnect_progress;
+            g_cancelable = 1;
             connected = net_reconnect_last_profile();
+            g_cancelable = 0;
             net_progress_cb = previous_progress;
             if (connected) {
-                ui_message("WI-FI", "Wi-Fi reconnected. Retrying the request...");
+                ui_message("WI-FI", "Wi-Fi reconnected. Retrying the request...");   /* also clears any cancel */
                 return 1;
             }
+            http_cancel_reset();     /* a cancelled reconnect returns to this menu, not to Back */
         }
         {
             char failed[384];
