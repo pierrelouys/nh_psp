@@ -1,5 +1,6 @@
 #include "app.h"
 #include "memprof.h"
+#include <sys/stat.h>
 
 PSP_MODULE_INFO("NHPSP", 0, 2, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER);
@@ -89,13 +90,23 @@ static int connect_wifi(void) {
     }
 }
 
+static int write_ca_file(const char *name, const unsigned char *data, unsigned int len, int always) {
+    struct stat st;
+    if (!always && stat(nh_path(name), &st) == 0 && (unsigned int)st.st_size == len) return 1;
+    FILE *cf = fopen(nh_path(name), "wb");
+    if (!cf) return 0;
+    size_t wrote = fwrite(data, 1, len, cf);
+    fclose(cf);
+    return wrote == len;
+}
+
+/* The small core store is what every connection loads, so it is always
+ * rewritten. The 227 KB full bundle is only read on the rare fallback path
+ * (see route.c), so it is written only when missing or a different size. */
 static int write_ca_bundle(void) {
     nh_make_dirs();
-    FILE *cf = fopen(nh_path("cacert.pem"), "wb");
-    if (!cf) return 0;
-    size_t wrote = fwrite(nh_ca_bundle, 1, nh_ca_bundle_len, cf);
-    fclose(cf);
-    return wrote == nh_ca_bundle_len;
+    return write_ca_file("cacert_core.pem", nh_ca_core, nh_ca_core_len, 1) &&
+           write_ca_file("cacert.pem", nh_ca_bundle, nh_ca_bundle_len, 0);
 }
 
 /* mode: 0 latest, 1 popular */

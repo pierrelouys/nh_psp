@@ -140,6 +140,7 @@ int http_get_to_memory_threaded(const char *url, unsigned char **data, size_t *l
                                  size_t max_bytes, long *status, int *fallback_worked,
                                  int *curl_code, char *error, size_t error_cap);
 void http_note_fallback_success(void);
+void http_prepare_route(const char *url);   /* main thread: settle route for a host before worker threads start */
 int http_tls_probe(const char *url, int verify, HttpInfo *info);
 double http_last_download_kbps(void);
 double http_current_download_kbps(void);
@@ -226,5 +227,28 @@ void search_history_add(const char *query);
 void search_history_clear(void);
 int diagnostics_run(void);
 
-extern const unsigned char nh_ca_bundle[];
+extern const unsigned char nh_ca_bundle[];     /* full Mozilla bundle, fallback only */
 extern const unsigned int nh_ca_bundle_len;
+extern const unsigned char nh_ca_core[];       /* small core store, loaded on every connection */
+extern const unsigned int nh_ca_core_len;
+
+/* route.c: resilient IP / CA-store selection (docs/NETWORK-RESILIENCE.md). */
+#define ROUTE_MAX_TRIED 8
+typedef struct {
+    char ip[16];          /* pinned IP to connect to; after a system-DNS success, the IP that worked */
+    int  system_dns;      /* 1: let the PSP resolver choose (no CURLOPT_RESOLVE) */
+    int  full_trust;      /* 1: verify against the full CA bundle instead of the core store */
+} Route;
+typedef struct {
+    int h, stage, k, main_thread, ntried;
+    char tried[ROUTE_MAX_TRIED][16];
+} RouteIter;
+void route_init(void);
+void route_flush(void);                        /* main thread only */
+void route_prepare(int h);                     /* main thread only */
+int  route_host_index(const char *url);        /* 0 nhentai.net, 1 i., 2 t., -1 other */
+void route_iter_begin(RouteIter *it, int h, int main_thread);
+int  route_iter_next(RouteIter *it, Route *out);
+void route_report(int h, const Route *r, int ok);
+const char *route_ca_path(int full);
+const char *route_peek_ip(int h);

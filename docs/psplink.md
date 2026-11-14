@@ -34,7 +34,8 @@ Keep the terminal open (it is serving `host0:`). Press HOME on the PSP, then Ctr
 | `nhpsp.prx`, `nhpsp.elf` | build output; the ELF is for symbolizing crashes |
 | `errors.log` | the app's log (appended across runs) |
 | `cache/` | `curl-trace.log`, `tls-probe.log` |
-| `cacert.pem` | CA bundle the app writes at startup |
+| `cacert_core.pem`, `cacert.pem` | CA stores the app writes at startup: the small core store every connection loads, and the full bundle used only on fallback |
+| `netstate.txt` | learned good IP per host and which hosts need the full CA store (see `docs/NETWORK-RESILIENCE.md`) |
 | `usbhostfs.log` | `usbhostfs_pc` output |
 
 `dist/` is git-ignored and never wiped by the script, so earlier logs survive.

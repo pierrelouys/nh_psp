@@ -12,7 +12,7 @@ Popular galleries is a fixed list from a parameterless endpoint; the first 4 are
 
 ## Network fallback and settings
 
-Requests use normal DNS first. If that cannot connect, the request is retried once with pinned IPs (via `CURLOPT_RESOLVE`; TLS still verifies the real hostname), and the fallback then stays on for the session. Settings (`settings.txt` next to the app) can force the fallback always, edit the three pinned IPs (nhentai.net, i., t.; defaults are the previous hardcoded values), and turn logging on/off. Removing a favorite asks for confirmation.
+Each request picks its destination in this order: the last IP that completed a verified request (learned, `netstate.txt`), the pinned IP from settings, fresh IPs from DNS-over-HTTPS (only if those are unreachable), and finally the PSP's own DNS. TLS always verifies the real hostname, so an IP is only a routing hint. Certificates are checked against a small core CA store first and, if a chain is not anchored there, once more against the full bundle (the host is then remembered). See `docs/NETWORK-RESILIENCE.md`. Settings (`settings.txt` next to the app) can force pinned IPs only (never use the PSP's DNS), edit the three pinned IPs (nhentai.net, i., t.; defaults are the previous hardcoded values), and turn logging on/off. Removing a favorite asks for confirmation.
 
 ## Diagnostics
 

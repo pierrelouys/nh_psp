@@ -180,6 +180,9 @@ void nh_load_thumbs(Gallery *out,int count){
          * heap. Do not run it while independent thumbnail workers are using
          * curl and allocating their response buffers. Resume sampling after
          * every worker has been joined. */
+        /* Settle the route (reachability / DoH) once, on this thread, so the
+         * silent workers find a working candidate. */
+        for (int i=0;i<count;i++) if (out[i].thumb_url[0]) { http_prepare_route(out[i].thumb_url); break; }
         ui_free_memory_probe_pause();
         http_set_activity("Downloading thumbnails in parallel");
         nh_diag("THUMBS parallel launch count=%d stack=0x8000",count);

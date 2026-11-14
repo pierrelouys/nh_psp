@@ -83,8 +83,10 @@ int http_init(void) {
     memprof_mark("curl-init-enter");
     /* Resolve mutable path/settings state on the main thread before any
      * per-image workers are started. */
-    snprintf(g_ca_path, sizeof(g_ca_path), "%s", nh_path("cacert.pem"));
     (void)settings_force_fallback();
+    route_init();
+    /* Diagnostics and file downloads keep using the full bundle. */
+    snprintf(g_ca_path, sizeof(g_ca_path), "%s", route_ca_path(1));
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
         set_error("curl_global_init failed");
         return 0;
@@ -101,6 +103,7 @@ int http_init(void) {
 }
 
 void http_shutdown(void) {
+    route_flush();
     if (g_curl) curl_easy_cleanup(g_curl);
     g_curl = NULL;
     curl_global_cleanup();
@@ -126,32 +129,35 @@ static void clear_info(HttpInfo *i) {
     if (i) memset(i, 0, sizeof(*i));
 }
 
-/* nhentai.net hosts: normal DNS first. If that fails to connect (censored or
- * stale DNS), fall back to pinned IPs from settings via CURLOPT_RESOLVE. This
- * only picks the TCP destination; TLS still verifies the real hostname. Once
- * the fallback has worked, it is used for the rest of the session so we do not
- * pay a failed DNS attempt on every request. The settings can force it. */
-static int g_prefer_fallback;
+/* nhentai.net hosts. Where to connect and which CA store to verify against is
+ * decided in route.c: learned IP, pinned IP, DNS-over-HTTPS, then the PSP's own
+ * DNS, with a small core CA store and a full-bundle retry. The IP is only a
+ * routing hint; TLS still verifies the real hostname, and verification is never
+ * disabled. See docs/NETWORK-RESILIENCE.md. */
+static int g_prefer_fallback;          /* a pinned-IP route has worked this session */
 static CURLcode g_last_rc;
-static const char *const k_prefix[3] = {"https://nhentai.net/", "https://i.nhentai.net/", "https://t.nhentai.net/"};
+static char g_last_err[CURL_ERROR_SIZE];
 
-static int fallback_host(const char *url) {
-    if (!url) return -1;
-    for (int i = 0; i < 3; i++) if (strstr(url, k_prefix[i]) == url) return i;
-    return -1;
-}
+static int fallback_host(const char *url) { return route_host_index(url); }
 static int fallback_now(void) { return settings_force_fallback() || g_prefer_fallback; }
-static struct curl_slist *add_psp_resolve(const char *url, int fallback) {
-    int h = fallback ? fallback_host(url) : -1;
+static struct curl_slist *add_psp_resolve(const char *url, const char *ip) {
+    int h = (ip && ip[0]) ? fallback_host(url) : -1;
     if (h < 0) return NULL;
     char entry[80];
-    snprintf(entry, sizeof(entry), "%s:443:%s", settings_host(h), settings_ip(h));
+    snprintf(entry, sizeof(entry), "%s:443:%s", settings_host(h), ip);
     return curl_slist_append(NULL, entry);
 }
 static int is_connect_failure(CURLcode rc) {
     return rc == CURLE_COULDNT_RESOLVE_HOST || rc == CURLE_COULDNT_CONNECT ||
            rc == CURLE_OPERATION_TIMEDOUT || rc == CURLE_SSL_CONNECT_ERROR ||
            rc == CURLE_PEER_FAILED_VERIFICATION || rc == CURLE_RECV_ERROR || rc == CURLE_SEND_ERROR;
+}
+/* mbedTLS reports expiry / name mismatch (a wrong or block-page server) separately
+ * from "no trusted anchor". Only the latter can be cured by the full CA bundle. */
+static int is_trust_miss(CURLcode rc, const char *err) {
+    if (rc != CURLE_PEER_FAILED_VERIFICATION) return 0;
+    if (!err || !*err) return 1;
+    return !(strstr(err, "EXPIRED") || strstr(err, "CN_MISMATCH") || strstr(err, "REVOKED") || strstr(err, "FUTURE"));
 }
 
 static void log_http_error(const char *url, CURLcode rc, long code, long os_errno,
@@ -335,7 +341,7 @@ int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes,
 
     curl_easy_reset(g_curl);
     progress_begin(g_curl);
-    struct curl_slist *psp_resolve = add_psp_resolve(url, fallback_now());
+    struct curl_slist *psp_resolve = add_psp_resolve(url, fallback_now() ? route_peek_ip(fallback_host(url)) : NULL);
     if (psp_resolve) curl_easy_setopt(g_curl, CURLOPT_RESOLVE, psp_resolve);
     curl_easy_setopt(g_curl, CURLOPT_URL, url);
     curl_easy_setopt(g_curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -454,7 +460,7 @@ int http_tls_probe(const char *url, int verify, HttpInfo *info) {
     FILE *trace = nh_log_fopen("cache/tls-probe.log","ab");
 
     curl_easy_reset(g_curl);
-    struct curl_slist *psp_resolve = add_psp_resolve(url, fallback_now());
+    struct curl_slist *psp_resolve = add_psp_resolve(url, fallback_now() ? route_peek_ip(fallback_host(url)) : NULL);
     if (psp_resolve) curl_easy_setopt(g_curl, CURLOPT_RESOLVE, psp_resolve);
     curl_easy_setopt(g_curl, CURLOPT_URL, url);
     curl_easy_setopt(g_curl, CURLOPT_FOLLOWLOCATION, 0L);
@@ -508,11 +514,14 @@ int http_tls_probe(const char *url, int verify, HttpInfo *info) {
     return 1;
 }
 
-static int get_to_memory_once(const char *url, unsigned char **data, size_t *len, size_t max_bytes, long *status, int fallback) {
+static int get_to_memory_once(const char *url, unsigned char **data, size_t *len, size_t max_bytes, long *status, Route *rt) {
     g_last_rc = CURLE_OK;
+    g_last_err[0] = 0;
     g_chunks = 0; g_maxgap_ms = 0; g_last_chunk_ms = 0; g_first_chunk_ms = 0;
     unsigned int t_start = nh_ms();
-    nh_diag("HTTP try  mode=%s url=%s max_bytes=%lu signal=%d%%", fallback ? "pinned-ip" : "system-dns", url ? url : "", (unsigned long)max_bytes, net_signal_percent());
+    nh_diag("HTTP try  mode=%s%s%s trust=%s url=%s max_bytes=%lu signal=%d%%", rt->system_dns ? "system-dns" : "pinned-ip",
+            rt->system_dns ? "" : " ip=", rt->system_dns ? "" : rt->ip, rt->full_trust ? "full" : "core",
+            url ? url : "", (unsigned long)max_bytes, net_signal_percent());
     g_current_download_kbps = 0.0; g_current_bytes = 0; g_speed_last_ms = 0; g_speed_last_bytes = 0;
     if (data) *data = NULL;
     if (len) *len = 0;
@@ -524,7 +533,7 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
 
     curl_easy_reset(g_curl);
     progress_begin(g_curl);
-    struct curl_slist *psp_resolve = add_psp_resolve(url, fallback);
+    struct curl_slist *psp_resolve = add_psp_resolve(url, rt->system_dns ? NULL : rt->ip);
     if (psp_resolve) curl_easy_setopt(g_curl, CURLOPT_RESOLVE, psp_resolve);
     curl_easy_setopt(g_curl, CURLOPT_URL, url);
     curl_easy_setopt(g_curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -546,7 +555,7 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
     curl_easy_setopt(g_curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(g_curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
     curl_easy_setopt(g_curl, CURLOPT_CAPATH, NULL);
-    curl_easy_setopt(g_curl, CURLOPT_CAINFO, g_ca_path);
+    curl_easy_setopt(g_curl, CURLOPT_CAINFO, route_ca_path(rt->full_trust));
     /* Verbose trace of the most recent request only (overwritten each time),
      * so a failure can be inspected without the log growing forever. */
     FILE *trace = nh_log_fopen("cache/curl-last.log","wb");
@@ -557,6 +566,7 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
 
     CURLcode rc = curl_easy_perform(g_curl);
     g_last_rc = rc;
+    snprintf(g_last_err, sizeof(g_last_err), "%s", errbuf);
     if (trace) fclose(trace);
     long code = 0, os_errno = 0; char *primary = NULL; char *ctype = NULL; char *effective = NULL; long redirects = 0; double total_seconds=0.0;
     curl_easy_getinfo(g_curl, CURLINFO_TOTAL_TIME, &total_seconds);
@@ -568,6 +578,7 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
     curl_easy_getinfo(g_curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_getinfo(g_curl, CURLINFO_OS_ERRNO, &os_errno);
     curl_easy_getinfo(g_curl, CURLINFO_PRIMARY_IP, &primary);
+    if (rt->system_dns && primary && settings_valid_ip(primary)) snprintf(rt->ip, sizeof(rt->ip), "%s", primary);
     {
         double t_dns = 0, t_conn = 0, t_tls = 0, t_pre = 0, t_ttfb = 0, t_tot = 0;
         curl_easy_getinfo(g_curl, CURLINFO_NAMELOOKUP_TIME, &t_dns);
@@ -578,7 +589,7 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
         curl_easy_getinfo(g_curl, CURLINFO_TOTAL_TIME, &t_tot);
         unsigned int wall = nh_ms() - t_start;
         nh_diag("HTTP %s mode=%s url=%s curl=%d(%s) http=%ld bytes=%lu wall=%ums", rc == CURLE_OK && code >= 200 && code < 300 ? "ok  " : "FAIL",
-                fallback ? "pinned-ip" : "system-dns", url ? url : "", (int)rc, curl_easy_strerror(rc), code, (unsigned long)sink.bytes, wall);
+                rt->system_dns ? "system-dns" : "pinned-ip", url ? url : "", (int)rc, curl_easy_strerror(rc), code, (unsigned long)sink.bytes, wall);
         nh_diag("HTTP timing  dns=%.0fms tcp_connect_done=%.0fms tls_done=%.0fms request_sent=%.0fms first_byte=%.0fms total=%.0fms  (cumulative from start; transfer=%.0fms)",
                 t_dns * 1000, t_conn * 1000, t_tls * 1000, t_pre * 1000, t_ttfb * 1000, t_tot * 1000, (t_tot - t_ttfb) * 1000);
         nh_diag("HTTP detail  ip=%s chunks=%u longest_gap_between_chunks=%ums avg=%.1fKB/s redirects=%ld os_errno=%ld signal=%d%% err=%s",
@@ -615,21 +626,36 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
 }
 
 int http_get_to_memory(const char *url, unsigned char **data, size_t *len, size_t max_bytes, long *status) {
-    int fb = fallback_now();
     unsigned int t0 = nh_ms();
-    nh_diag("FETCH begin url=%s first_attempt=%s (force=%d session_prefers_fallback=%d)", url ? url : "", fb ? "pinned-ip" : "system-dns", settings_force_fallback(), g_prefer_fallback);
-    int ok = get_to_memory_once(url, data, len, max_bytes, status, fb);
-    if (ok || fb || fallback_host(url) < 0 || !is_connect_failure(g_last_rc)) {
-        if (!ok && !fb) nh_diag("FETCH no fallback retry: %s", fallback_host(url) < 0 ? "host has no pinned IP" : "error type is not a connection failure");
-        nh_diag("FETCH %s total=%ums url=%s", ok ? "done" : "FAILED", nh_ms() - t0, url ? url : "");
-        return ok;
+    int h = route_host_index(url), ok = 0, attempts = 0;
+    RouteIter it;
+    Route r;
+    memset(&r, 0, sizeof(r));
+    nh_diag("FETCH begin url=%s host_index=%d pinned_only=%d", url ? url : "", h, settings_force_fallback());
+    route_iter_begin(&it, h, 1);
+    while (route_iter_next(&it, &r)) {
+        attempts++;
+        ok = get_to_memory_once(url, data, len, max_bytes, status, &r);
+        if (!ok && !r.full_trust && is_trust_miss(g_last_rc, g_last_err)) {
+            nh_diag("FETCH core CA store did not anchor the chain (%s); retrying this route with the full store", g_last_err);
+            http_set_activity("Retrying with full CA store");
+            r.full_trust = 1;
+            ok = get_to_memory_once(url, data, len, max_bytes, status, &r);
+        }
+        route_report(h, &r, ok);
+        if (ok || !is_connect_failure(g_last_rc)) break;
+        nh_diag("FETCH route failed after %ums (curl=%d %s); trying next route", nh_ms() - t0, (int)g_last_rc, curl_easy_strerror(g_last_rc));
+        http_set_activity("Trying another route");
     }
-    /* Normal DNS path failed: retry once with the pinned IP. */
-    nh_diag("FETCH system-dns attempt failed after %ums (curl=%d %s); retrying with pinned IP", nh_ms() - t0, (int)g_last_rc, curl_easy_strerror(g_last_rc));
-    http_set_activity("Retrying with fallback IP");
-    ok = get_to_memory_once(url, data, len, max_bytes, status, 1);
-    if (ok) { g_prefer_fallback = 1; nh_diag("FETCH fallback worked; pinned IPs will be used for the rest of this session"); }
-    nh_diag("FETCH %s total=%ums (includes failed system-dns attempt) url=%s", ok ? "done" : "FAILED", nh_ms() - t0, url ? url : "");
+    if (!attempts) {
+        if (data) *data = NULL;
+        if (len) *len = 0;
+        if (status) *status = 0;
+        set_error("No reachable route to the server");
+    }
+    if (ok && !r.system_dns) g_prefer_fallback = 1;
+    route_flush();
+    nh_diag("FETCH %s total=%ums routes_tried=%d url=%s", ok ? "done" : "FAILED", nh_ms() - t0, attempts, url ? url : "");
     return ok;
 }
 
@@ -667,7 +693,7 @@ static size_t write_parallel_mem(void *ptr, size_t size, size_t nmemb, void *use
 }
 
 static int parallel_get_once(const char *url, unsigned char **data, size_t *len,
-                             size_t max_bytes, long *status, int fallback,
+                             size_t max_bytes, long *status, Route *rt,
                              int *curl_code, char *error, size_t error_cap) {
     CURL *easy = NULL;
     struct curl_slist *psp_resolve = NULL;
@@ -694,7 +720,7 @@ static int parallel_get_once(const char *url, unsigned char **data, size_t *len,
         return 0;
     }
 
-    psp_resolve = add_psp_resolve(url, fallback);
+    psp_resolve = add_psp_resolve(url, rt->system_dns ? NULL : rt->ip);
     if (psp_resolve) curl_easy_setopt(easy, CURLOPT_RESOLVE, psp_resolve);
     curl_easy_setopt(easy, CURLOPT_URL, url);
     curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 1L);
@@ -717,10 +743,15 @@ static int parallel_get_once(const char *url, unsigned char **data, size_t *len,
     curl_easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(easy, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
     curl_easy_setopt(easy, CURLOPT_CAPATH, NULL);
-    curl_easy_setopt(easy, CURLOPT_CAINFO, g_ca_path);
+    curl_easy_setopt(easy, CURLOPT_CAINFO, route_ca_path(rt->full_trust));
 
     rc = curl_easy_perform(easy);
     curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &code);
+    {
+        char *primary = NULL;
+        curl_easy_getinfo(easy, CURLINFO_PRIMARY_IP, &primary);
+        if (rt->system_dns && primary && settings_valid_ip(primary)) snprintf(rt->ip, sizeof(rt->ip), "%s", primary);
+    }
     if (status) *status = code;
     if (curl_code) *curl_code = (int)rc;
     curl_easy_cleanup(easy);
@@ -752,9 +783,11 @@ static int parallel_get_once(const char *url, unsigned char **data, size_t *len,
 int http_get_to_memory_threaded(const char *url, unsigned char **data, size_t *len,
                                 size_t max_bytes, long *status, int *fallback_worked,
                                 int *curl_code, char *error, size_t error_cap) {
-    int fallback = fallback_now();
-    int ok;
+    int h = route_host_index(url), ok = 0;
     int local_code = (int)CURLE_FAILED_INIT;
+    RouteIter it;
+    Route r;
+    memset(&r, 0, sizeof(r));
     if (fallback_worked) *fallback_worked = 0;
     if (data) *data = NULL;
     if (len) *len = 0;
@@ -766,25 +799,34 @@ int http_get_to_memory_threaded(const char *url, unsigned char **data, size_t *l
         return 0;
     }
 
-    ok = parallel_get_once(url, data, len, max_bytes, status, fallback,
-                           &local_code, error, error_cap);
-    if (curl_code) *curl_code = local_code;
-    if (ok) {
-        if (fallback && fallback_worked) *fallback_worked = 1;
-        return 1;
-    }
-
-    if (!fallback && fallback_host(url) >= 0 && is_connect_failure((CURLcode)local_code)) {
-        ok = parallel_get_once(url, data, len, max_bytes, status, 1,
+    /* Worker threads: no logging, no DoH (http_prepare_route() settles that on
+     * the main thread before the batch starts). */
+    route_iter_begin(&it, h, 0);
+    while (route_iter_next(&it, &r)) {
+        ok = parallel_get_once(url, data, len, max_bytes, status, &r,
                                &local_code, error, error_cap);
-        if (curl_code) *curl_code = local_code;
-        if (ok && fallback_worked) *fallback_worked = 1;
+        if (!ok && !r.full_trust && is_trust_miss((CURLcode)local_code, error)) {
+            r.full_trust = 1;
+            ok = parallel_get_once(url, data, len, max_bytes, status, &r,
+                                   &local_code, error, error_cap);
+        }
+        route_report(h, &r, ok);
+        if (ok || !is_connect_failure((CURLcode)local_code)) break;
     }
+    if (curl_code) *curl_code = local_code;
+    if (ok && !r.system_dns && fallback_worked) *fallback_worked = 1;
+    if (!ok && local_code == (int)CURLE_FAILED_INIT && error && error_cap && !error[0])
+        snprintf(error, error_cap, "No reachable route to the server");
     return ok;
 }
 
 void http_note_fallback_success(void) {
     g_prefer_fallback = 1;
+    route_flush();          /* main thread (called after the workers are joined) */
+}
+
+void http_prepare_route(const char *url) {
+    route_prepare(route_host_index(url));
 }
 
 int http_get_to_file(const char *url, const char *path, long *status) {
