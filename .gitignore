@@ -16,3 +16,6 @@ dist/
 
 # per-device user query history
 search_history.txt
+
+# etc
+*.patch

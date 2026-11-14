@@ -20,10 +20,14 @@ app's logs land on the PC while it runs.
 tools/psplink/run.sh                # build, launch, follow errors.log
 tools/psplink/run.sh --build-only   # build and stage only
 PSPLINK_PORT=10000 JOBS=2 USBHOSTFS_SUDO=0 tools/psplink/run.sh
+PSPLINK_RESET=1 tools/psplink/run.sh   # experimental: restart PSPLink first
 ```
 
-Keep the terminal open (it is serving `host0:`). Press HOME on the PSP, then Ctrl-C. A live shell:
-`pspsh -p 10000`.
+PSPLink does not free memory left behind by other apps, so heap figures depend on what ran before. The reliable
+fix is to quit PSPLink to the XMB and start it again before a measurement run. `PSPLINK_RESET=1` automates that
+with `pspsh reset`, but `reset` drops the USB device (on WSL2 it must be re-attached through usbipd-win) and
+may need `usbhostfs_pc` restarted, so it is off by default. The script always tries to unload a stale `nhpsp`
+module from an earlier run.
 
 ## Where things go
 

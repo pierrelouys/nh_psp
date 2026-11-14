@@ -915,11 +915,70 @@ static void ucs2_to_text(const unsigned short *src,char *dst,size_t cap){
     dst[n]=0;
 }
 
+/* The rest of the UI is drawn by the CPU straight into the EDRAM framebuffers,
+ * so the GU is initialised but never configured. Sony's dialogs render through
+ * the GE into the GU's draw buffer: with no draw buffer, display list or
+ * per-frame GU swap they run (input and sounds work) but nothing reaches the
+ * screen. For the lifetime of the dialog, point the GU at the same two
+ * framebuffers, put a depth buffer behind them, and run one GU frame per
+ * update, as the SDK's OSK sample does. The depth buffer overlays the bitmap
+ * cache, which is dropped afterwards. */
+typedef struct { unsigned int *list; void *raw; } OskGu;
+
+static int osk_gu_begin(OskGu *g){
+    uint8_t *edram=(uint8_t*)sceGeEdramGetAddr();
+    size_t fb=fb_bytes(),depth_end=fb*2U+(size_t)FB_W*SCREEN_H*2U;
+    void *raw;
+    if(!edram||!g_draw_fb||!g_display_fb||(size_t)sceGeEdramGetSize()<depth_end)return 0;
+    raw=malloc(16384+16);            /* display list, only freed with the dialog */
+    if(!raw)return 0;
+    g->list=(unsigned int*)(((uintptr_t)raw+15U)&~(uintptr_t)15U);
+    g->raw=raw;
+    sceGuStart(GU_DIRECT,g->list);
+    sceGuDrawBuffer(GU_PSM_8888,(void*)(size_t)((uint8_t*)g_draw_fb-edram),FB_W);
+    sceGuDispBuffer(SCREEN_W,SCREEN_H,(void*)(size_t)((uint8_t*)g_display_fb-edram),FB_W);
+    sceGuDepthBuffer((void*)(size_t)(fb*2U),FB_W);
+    sceGuOffset(2048-(SCREEN_W/2),2048-(SCREEN_H/2));
+    sceGuViewport(2048,2048,SCREEN_W,SCREEN_H);
+    sceGuDepthRange(0xc350,0x2710);
+    sceGuScissor(0,0,SCREEN_W,SCREEN_H);
+    sceGuEnable(GU_SCISSOR_TEST);
+    sceGuDepthFunc(GU_GEQUAL);
+    sceGuEnable(GU_DEPTH_TEST);
+    sceGuFrontFace(GU_CW);
+    sceGuShadeModel(GU_SMOOTH);
+    sceGuEnable(GU_CULL_FACE);
+    sceGuEnable(GU_CLIP_PLANES);
+    sceGuFinish();sceGuSync(0,0);
+    sceDisplayWaitVblankStart();
+    sceGuDisplay(GU_TRUE);
+    return 1;
+}
+/* One GU frame: clear, then let the dialog draw over it, then swap. */
+static void osk_gu_frame(OskGu *g,int visible){
+    sceGuStart(GU_DIRECT,g->list);
+    sceGuClearColor(0xFF121212);
+    sceGuClearDepth(0);
+    sceGuClear(GU_COLOR_BUFFER_BIT|GU_DEPTH_BUFFER_BIT);
+    sceGuFinish();sceGuSync(0,0);
+    if(visible)sceUtilityOskUpdate(1);
+    sceDisplayWaitVblankStart();
+    sceGuSwapBuffers();
+}
+static void osk_gu_end(OskGu *g){
+    sceGuSync(0,0);
+    free(g->raw);g->raw=NULL;g->list=NULL;
+    /* Hand the screen back to the CPU renderer: show a known buffer and drop
+     * the bitmap cache, whose EDRAM the depth buffer overwrote. */
+    sceDisplaySetFrameBuf(g_display_fb,FB_W,PSP_DISPLAY_PIXEL_FORMAT_8888,PSP_DISPLAY_SETBUF_NEXTFRAME);
+    ui_bitmap_scale_cache_invalidate();
+}
+
 /* Sony's firmware keyboard. Utility rendering owns the display while active. */
 static int ui_text_input_sony(const char *title,char *buf,size_t cap){
     unsigned short desc[32],intext[128],outtext[128];
     SceUtilityOskData data;SceUtilityOskParams params;
-    int finished=0;
+    int finished=0;OskGu gu;
     if(!buf||cap<2)return 0;
     memset(&data,0,sizeof(data));memset(&params,0,sizeof(params));
     text_to_ucs2(title?title:"Search",desc,32);
@@ -939,19 +998,19 @@ static int ui_text_input_sony(const char *title,char *buf,size_t cap){
     params.base.graphicsThread=17;params.base.accessThread=19;
     params.base.fontThread=18;params.base.soundThread=16;
     params.datacount=1;params.data=&data;params.state=PSP_UTILITY_OSK_DIALOG_NONE;
-    if(sceUtilityOskInitStart(&params)<0)return 0;
+    if(!osk_gu_begin(&gu))return 0;
+    if(sceUtilityOskInitStart(&params)<0){osk_gu_end(&gu);return 0;}
     {
         int shutdown_started=0,drain_frames=0;
         while(!finished&&g_running){
             int state=sceUtilityOskGetStatus();
-            if(state==PSP_UTILITY_DIALOG_VISIBLE)sceUtilityOskUpdate(1);
-            else if(state==PSP_UTILITY_DIALOG_QUIT&&!shutdown_started){
+            if(state==PSP_UTILITY_DIALOG_QUIT&&!shutdown_started){
                 if(sceUtilityOskShutdownStart()<0)break;
                 shutdown_started=1;
             }else if(state==PSP_UTILITY_DIALOG_NONE)finished=1;
             /* FINISHED is an intermediate terminal status; SDK utility
              * dialogs settle to NONE after shutdown has completed. */
-            sceDisplayWaitVblankStart();sceKernelDelayThread(5000);
+            osk_gu_frame(&gu,state==PSP_UTILITY_DIALOG_VISIBLE);
         }
         /* ShutdownStart is valid only after QUIT. Do not call it again after
          * FINISHED; simply wait for the documented NONE state. */
@@ -962,9 +1021,10 @@ static int ui_text_input_sony(const char *title,char *buf,size_t cap){
             }
         }
         while(sceUtilityOskGetStatus()!=PSP_UTILITY_DIALOG_NONE && drain_frames++<300){
-            sceDisplayWaitVblankStart();sceKernelDelayThread(5000);
+            osk_gu_frame(&gu,sceUtilityOskGetStatus()==PSP_UTILITY_DIALOG_VISIBLE);
         }
     }
+    osk_gu_end(&gu);
     ui_wait_buttons_released();
     if(finished&&data.result==PSP_UTILITY_OSK_RESULT_CHANGED){ucs2_to_text(outtext,buf,cap);return buf[0]!=0;}
     return 0;
@@ -990,26 +1050,29 @@ static const unsigned char danzeff_chars[4][3][3][4]={
 };
 /* Draw the four characters in the physical PSP face-button arrangement:
  * Triangle above, Cross below, Square to the left, Circle to the right.
- * A tiny label is used only for non-printing actions such as delete/space. */
+ * Printable characters use the 1.5x font so they are easy to read; a tiny
+ * normal-size label is used only for non-printing actions such as delete/space. */
+enum{DZ_CELL_W=136,DZ_CELL_H=40,DZ_CELL_STEP_Y=44,DZ_TOP=96};
 static void danzeff_draw_keychar(int bx,int by,int w,int h,unsigned char ch,
                                 int position,uint32_t color){
     char label[4];
-    int tw,x,y;
+    int tw,gh,x,y,big=0;
     if(!ch)strcpy(label,"-");
     else if(ch=='\b')strcpy(label,"DEL");
     else if(ch==' ')strcpy(label,"SP");
-    else{label[0]=(char)ch;label[1]=0;}
-    tw=font_width(1,label);
+    else{label[0]=(char)ch;label[1]=0;big=1;}
+    tw=big?font_width_big(label):font_width(1,label);
+    gh=big?font_height_big():11;
     if(position==0){                 /* Triangle: top */
-        x=bx+(w-tw)/2;y=by+1;
+        x=bx+(w-tw)/2;y=by+2;
     }else if(position==1){           /* Square: left */
-        x=bx+2+(24-tw)/2;y=by+(h-11)/2;
+        x=bx+2+(24-tw)/2;y=by+(h-gh)/2;
     }else if(position==2){           /* Cross: bottom */
-        x=bx+(w-tw)/2;y=by+h-12;
+        x=bx+(w-tw)/2;y=by+h-gh-2;
     }else{                           /* Circle: right */
-        x=bx+w-26+(24-tw)/2;y=by+(h-11)/2;
+        x=bx+w-26+(24-tw)/2;y=by+(h-gh)/2;
     }
-    font_draw(x,y,1,label,color);
+    if(big)font_draw_big(x,y,label,color);else font_draw(x,y,1,label,color);
 }
 
 static int ui_text_input_danzeff(const char *title,char *buf,size_t cap){
@@ -1063,15 +1126,15 @@ static int ui_text_input_danzeff(const char *title,char *buf,size_t cap){
             font_draw(20,74,1,mode_label,UI_COLOR_ALT);
         }
         for(int y=0;y<3;y++)for(int x=0;x<3;x++){
-            int bx=27+x*143,by=96+y*42,active=(x==sx&&y==sy);
-            ui_fill_rect_alpha(bx,by,136,36,active?0xD0445668:0x90000000);
-            ui_outline_rect(bx,by,136,36,active?UI_COLOR_ACCENT:UI_COLOR_LINE);
+            int bx=27+x*143,by=DZ_TOP+y*DZ_CELL_STEP_Y,active=(x==sx&&y==sy);
+            ui_fill_rect_alpha(bx,by,DZ_CELL_W,DZ_CELL_H,active?0xD0445668:0x90000000);
+            ui_outline_rect(bx,by,DZ_CELL_W,DZ_CELL_H,active?UI_COLOR_ACCENT:UI_COLOR_LINE);
             const unsigned char *keys=danzeff_chars[mode*2+(shift?1:0)][y][x];
             uint32_t key_color=active?UI_COLOR_ACCENT:UI_COLOR_FG;
-            danzeff_draw_keychar(bx,by,136,36,keys[0],0,key_color); /* Triangle */
-            danzeff_draw_keychar(bx,by,136,36,keys[1],1,key_color); /* Square */
-            danzeff_draw_keychar(bx,by,136,36,keys[2],2,key_color); /* Cross */
-            danzeff_draw_keychar(bx,by,136,36,keys[3],3,key_color); /* Circle */
+            danzeff_draw_keychar(bx,by,DZ_CELL_W,DZ_CELL_H,keys[0],0,key_color); /* Triangle */
+            danzeff_draw_keychar(bx,by,DZ_CELL_W,DZ_CELL_H,keys[1],1,key_color); /* Square */
+            danzeff_draw_keychar(bx,by,DZ_CELL_W,DZ_CELL_H,keys[2],2,key_color); /* Cross */
+            danzeff_draw_keychar(bx,by,DZ_CELL_W,DZ_CELL_H,keys[3],3,key_color); /* Circle */
         }
         ui_fill_rect(0,FOOT_Y,480,FOOT_H,UI_COLOR_BG);
         ui_fill_rect(0,FOOT_Y,480,1,UI_COLOR_LINE);

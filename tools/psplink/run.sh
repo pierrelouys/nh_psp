@@ -5,7 +5,7 @@
 #
 #   tools/psplink/run.sh               build, stage, launch, follow errors.log
 #   tools/psplink/run.sh --build-only  build and stage only
-#   PSPLINK_PORT=10000  JOBS=2  USBHOSTFS_SUDO=0  (environment overrides)
+#   PSPLINK_PORT=10000  JOBS=2  USBHOSTFS_SUDO=0  PSPLINK_RESET=1  (environment overrides)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -117,20 +117,39 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+# Poll until PSPLink answers on $PORT (up to $1 seconds).
+wait_for_psplink() {
+  local tries="$1" _
+  for _ in $(seq 1 "$tries"); do
+    if ! kill -0 "$HOSTFS_PID" 2>/dev/null; then
+      cat "$HOSTFS_LOG" >&2 || true
+      die "usbhostfs_pc exited before PSPLink connected."
+    fi
+    if timeout 3 "$PSPSH" -p "$PORT" -e "modlist" >/dev/null 2>&1; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
 say "Waiting for PSPLink on port $PORT; start PSPLink on the PSP and connect USB."
-CONNECTED=0
-for _ in $(seq 1 60); do
-  if ! kill -0 "$HOSTFS_PID" 2>/dev/null; then
-    cat "$HOSTFS_LOG" >&2 || true
-    die "usbhostfs_pc exited before PSPLink connected."
-  fi
-  if timeout 3 "$PSPSH" -p "$PORT" -e "modlist" >/dev/null 2>&1; then
-    CONNECTED=1
-    break
-  fi
-  sleep 1
+wait_for_psplink 60 || { cat "$HOSTFS_LOG" >&2 || true; die "PSPLink did not answer on port $PORT. Check USB passthrough and the PSPLink app."; }
+
+# Best effort: drop a stale copy of this app from an earlier run (errors ignored).
+# Memory held by *other* apps is only released by restarting PSPLink on the PSP.
+for cmd in "modstop $APP" "modunld $APP"; do
+  timeout 5 "$PSPSH" -p "$PORT" -e "$cmd" >/dev/null 2>&1 || true
 done
-[[ "$CONNECTED" == 1 ]] || { cat "$HOSTFS_LOG" >&2 || true; die "PSPLink did not answer on port $PORT. Check USB passthrough and the PSPLink app."; }
+
+# Opt-in (PSPLINK_RESET=1): `reset` restarts PSPLink, which drops the USB device.
+# On WSL2 the device then has to be re-attached through usbipd-win, so this
+# re-runs the attach step before waiting; the wait is bounded, never endless.
+if [[ "${PSPLINK_RESET:-0}" == 1 ]]; then
+  say "Resetting PSPLink to clear user memory"
+  timeout 5 "$PSPSH" -p "$PORT" -e "reset" >/dev/null 2>&1 || true
+  sleep 3
+  if is_wsl; then ensure_wsl_psp_attached; fi
+  wait_for_psplink 30 || { cat "$HOSTFS_LOG" >&2 || true; die "PSPLink did not come back after reset (usbhostfs_pc may need a restart). Start PSPLink on the PSP and run again, without PSPLINK_RESET."; }
+fi
 
 say "Loading user PRX: host0:/$APP.prx"
 LOAD_OUTPUT="$("$PSPSH" -p "$PORT" -e "ldstart host0:/$APP.prx" 2>&1 || true)"
