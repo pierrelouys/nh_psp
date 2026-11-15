@@ -124,7 +124,8 @@ static void draw_reader(const uint32_t *pix,int iw,int ih,int page,int total,int
     int dw=iw,dh=ih;
     ui_clear(0xFF000000);
     reader_scaled_dimensions(iw,ih,view_w,view_h,zoom_pct,&dw,&dh);
-    if(dw<1)dw=1;if(dh<1)dh=1;
+    if(dw<1)dw=1;
+    if(dh<1)dh=1;
     {
         int crop_w=(dw>view_w)?(int)((long)iw*view_w/dw):iw;
         int crop_h=(dh>view_h)?(int)((long)ih*view_h/dh):ih;
@@ -136,7 +137,8 @@ static void draw_reader(const uint32_t *pix,int iw,int ih,int page,int total,int
         int crop_x=(dw>view_w)?cx+g_reader_panx:0;
         int crop_y=(dh>view_h)?cy+g_reader_pany:0;
         int dx=(dw<view_w)?(view_w-dw)/2:0,dy=(dh<view_h)?(view_h-dh)/2:0;
-        if(crop_x<0)crop_x=0;if(crop_y<0)crop_y=0;
+        if(crop_x<0)crop_x=0;
+        if(crop_y<0)crop_y=0;
         if(crop_x+crop_w>iw)crop_x=iw-crop_w;
         if(crop_y+crop_h>ih)crop_y=ih-crop_h;
         if(tate_mode){
@@ -505,7 +507,8 @@ int reader_run(const Gallery *g){
                 int scale=settings_reader_scroll_speed();
                 int key_speed_x=dw>view_w?((dw/90)>8?(dw/90):8)*scale/5:0;
                 int key_speed_y=dh>view_h?((dh/90)>8?(dh/90):8)*scale/5:0;
-                if(key_speed_x<1)key_speed_x=1;if(key_speed_y<1)key_speed_y=1;
+                if(key_speed_x<1)key_speed_x=1;
+                if(key_speed_y<1)key_speed_y=1;
                 int pan_left=tate_mode?PSP_CTRL_UP:PSP_CTRL_LEFT;
                 int pan_right=tate_mode?PSP_CTRL_DOWN:PSP_CTRL_RIGHT;
                 int pan_up=tate_mode?PSP_CTRL_RIGHT:PSP_CTRL_UP;

@@ -47,7 +47,13 @@ static int axis_build(Axis *a, int src, int dst, float extent, Bump *bp) {
     size_t total = 0, o = 0;
     int d, j;
     memset(a, 0, sizeof(*a));
-    lut_init();
+    /* bp != NULL means this may be running on the Media Engine, which must never build the table
+     * itself (sinf + global writes, caches not coherent): imgscale_prepare() has to have run on the
+     * main CPU and been written back to RAM. mecodec_run() checks that before any job. */
+    if (!g_lut_ready) {
+        if (bp) return 0;
+        lut_init();
+    }
     a->start = bump_alloc(bp, sizeof(int) * dst);
     a->count = bump_alloc(bp, sizeof(int) * dst);
     a->off = bump_alloc(bp, sizeof(size_t) * dst);
@@ -183,6 +189,7 @@ int imgscale_plane(const uint8_t *src, int ss, int sw, int sh, uint8_t *dst, int
 }
 
 void imgscale_prepare(void) { lut_init(); }
+int imgscale_lut_ready(void) { return g_lut_ready; }
 
 /* Worst-case arena bytes for one imgscale_plane_b() call. */
 size_t imgscale_arena_bytes(int sw, int sh, int dw, int dh) {

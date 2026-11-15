@@ -51,8 +51,23 @@ PSPSDK = $(shell psp-config --pspsdk-path)
 include $(PSPSDK)/lib/build.mak
 
 ifeq ($(ME_DECODE),1)
+# Builds the vendored Media Engine custom-core library into a private prefix (no write access to the
+# pspdev tree needed). Needs: pspdev toolchain (psp-prxgen, psp-fixup-imports, psp-build-exports), cmake, xxd.
+ME_DIR_ABS = $(abspath $(ME_DIR))
+ME_PREFIX_ABS = $(abspath $(ME_PREFIX))
 $(ME_PREFIX)/lib/libme-core.a:
-	sh tools/build-me-core.sh $(ME_DIR) $(ME_PREFIX)
+	@for tool in cmake xxd psp-prxgen psp-fixup-imports psp-build-exports; do \
+		command -v $$tool >/dev/null 2>&1 || { echo "ME core build: '$$tool' not found"; exit 1; }; \
+	done
+	mkdir -p $(ME_PREFIX_ABS)/lib $(ME_PREFIX_ABS)/include/me-core-mapper/kernel $(ME_DIR_ABS)/build-psp
+	cd $(ME_DIR_ABS)/build-psp && PSPDEV="$${PSPDEV:-$$(psp-config --pspdev-path)}" && export PSPDEV && \
+		{ cmake .. > cmake.log 2>&1 || { cat cmake.log; exit 1; }; } && \
+		$(MAKE) -j$(NPROC) me-core me-core-lib && \
+		cp libme-core.a libme-core-lib.a $(ME_PREFIX_ABS)/lib/
+	for h in $(ME_DIR_ABS)/*.h; do \
+		case "$$h" in *me-core-mapping.def.h) ;; *) cp "$$h" $(ME_PREFIX_ABS)/include/me-core-mapper/ ;; esac; \
+	done
+	cp $(ME_DIR_ABS)/kernel/*.h $(ME_PREFIX_ABS)/include/me-core-mapper/kernel/
 src/me_host.o: $(ME_PREFIX)/lib/libme-core.a
 # the ME headers use the plain `asm` keyword
 src/me_host.o: CFLAGS += -std=gnu99

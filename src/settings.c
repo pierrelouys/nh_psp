@@ -82,7 +82,8 @@ void settings_set_show_free_memory(int on) { load(); S.show_free_memory = on != 
 void settings_set_tate_mode(int on) { load(); S.tate_mode = on != 0; save(); }
 void settings_set_load_thumbnails(int on) { load(); S.load_thumbnails = on != 0; save(); }
 void settings_set_search_input(int mode) { load(); if(mode>=0&&mode<=2){S.search_input=mode;save();} }
-void settings_set_reader_scroll_speed(int speed) { load(); if(speed<1)speed=1;if(speed>10)speed=10;S.reader_scroll_speed=speed;save(); }
+void settings_set_reader_scroll_speed(int speed) { load(); if(speed<1)speed=1;
+if(speed>10)speed=10;S.reader_scroll_speed=speed;save(); }
 const char *settings_host(int i) { return HOST[i]; }
 const char *settings_ip(int i) { load(); return S.ip[i]; }
 const char *settings_default_ip(int i) { return DEF[i]; }

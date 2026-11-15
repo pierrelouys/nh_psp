@@ -176,7 +176,9 @@ static int run_search_browser(const char *query){
                 max_page=api_page-1;api_page=max_page;sub=1000;continue;   /* ran past the end */
             }
             loaded=api_page;res_count=n;
-            if(np>0)num_pages=np;if(pp>0)per_page=pp;if(tot>0)total=tot;
+            if(np>0)num_pages=np;
+            if(pp>0)per_page=pp;
+            if(tot>0)total=tot;
         }
         int spp=((per_page>0?per_page:res_count)+MAX_GALLERIES-1)/MAX_GALLERIES;   /* screens per API page */
         int subs=(res_count+MAX_GALLERIES-1)/MAX_GALLERIES;
@@ -366,7 +368,7 @@ int main(int argc, char **argv) {
     memprof_mark("diagnostics-started");
     /* The ME is reset and taken over here, before the GU, Wi-Fi and the worker
      * threads exist (that is where every sample of the library initialises it). */
-    me_start();
+    me_start();      /* any failure here crashes the app on purpose (nh_fatal) */
     memprof_mark("me-started");
     setup_callbacks();
     memprof_mark("exit-callback-thread");

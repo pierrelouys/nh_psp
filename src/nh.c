@@ -96,6 +96,8 @@ typedef struct {
     int fallback_worked;
     int curl_code;
     unsigned int download_ms;
+    int slot;                 /* persistent curl handle used by this worker */
+    int stack_free;           /* worker stack headroom at exit (bytes), diagnostic */
     char error[192];
 } ThumbDownloadJob;
 
@@ -141,8 +143,9 @@ static int thumb_download_worker(SceSize args, void *argp) {
                                           512 * 1024, &job->status,
                                           &job->fallback_worked,
                                           &job->curl_code,
-                                          job->error, sizeof(job->error));
+                                          job->error, sizeof(job->error), job->slot);
     job->download_ms = nh_ms() - t0;
+    job->stack_free = sceKernelGetThreadStackFreeSize(0);
     job->done=1;
     return 0;
 }
@@ -222,6 +225,7 @@ void nh_load_thumbs(Gallery *out,int count){
                 continue;
             }
             snprintf(job->url,sizeof(job->url),"%s",out[i].thumb_url);
+            job->slot=i;
             snprintf(name,sizeof(name),"NH Thumb %d",i+1);
             tids[i] = sceKernelCreateThread(name,thumb_download_worker,32,0x8000,PSP_THREAD_ATTR_USER,NULL);
             if (tids[i] < 0) {
@@ -361,9 +365,9 @@ void nh_load_thumbs(Gallery *out,int count){
             if (!started[i]) continue;
             {
                 int wr = sceKernelWaitThreadEnd(tids[i],NULL);
-                nh_diag("THUMBS[%d] gallery=%d worker joined tid=%d rc=%d ok=%d curl=%d http=%ld bytes=%lu ms=%u error=%s",
+                nh_diag("THUMBS[%d] gallery=%d worker joined tid=%d rc=%d ok=%d curl=%d http=%ld bytes=%lu ms=%u stack_free=%d error=%s",
                         i,out[i].id,(int)tids[i],wr,jobs[i].ok,jobs[i].curl_code,jobs[i].status,
-                        (unsigned long)jobs[i].len,jobs[i].download_ms,
+                        (unsigned long)jobs[i].len,jobs[i].download_ms,jobs[i].stack_free,
                         jobs[i].error[0]?jobs[i].error:"none");
             }
             sceKernelDeleteThread(tids[i]);
@@ -441,7 +445,9 @@ static int nh_fetch_list_ex(const char *url,const char *label,Gallery *out,int m
     nh_diag("LIST %s: http+copy=%ums json_bytes=%lu parse=%ums parsed=%d",label?label:"list",tp-tl,(unsigned long)json_len,nh_ms()-tp,count);
     if(np||pp||tot){
         int a=0,b=0,c=0;json_parse_search_meta(tmp,&a,&b,&c);
-        if(np)*np=a;if(pp)*pp=b;if(tot)*tot=c;
+        if(np)*np=a;
+        if(pp)*pp=b;
+        if(tot)*tot=c;
     }
     free(tmp);
     if(count<=0){seterr("Gallery list response did not contain galleries.");return 0;}

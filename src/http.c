@@ -78,6 +78,35 @@ static void set_error(const char *s) {
     g_error[sizeof(g_error)-1] = 0;
 }
 
+/* ---- per-connection resource instrumentation ---------------------------------
+ * The PSP inet stack has no visible error when it runs out of something: connect()
+ * just never completes. These counters, logged with the net pool statistics, show
+ * which resource is draining before that happens (see NETPOOL lines in diag.log). */
+volatile unsigned g_net_sockets_made;   /* sockets libcurl created since the stack was (re)initialised */
+volatile int g_net_max_fd;              /* highest socket descriptor handed out since then */
+static int sockopt_cb(void *clientp, curl_socket_t fd, curlsocktype purpose) {
+    (void)clientp; (void)purpose;
+    g_net_sockets_made++;
+    if ((int)fd > g_net_max_fd) g_net_max_fd = (int)fd;
+    return CURL_SOCKOPT_OK;
+}
+typedef struct { int pool; int maximum; int free; } NhNetMallocStat;
+/* asm label: no clash with whatever pspnet.h declares; weak: links even if absent */
+extern int nh_net_malloc_stat(NhNetMallocStat *st) __asm__("sceNetGetMallocStat") __attribute__((weak));
+static void log_net_pool(const char *why) {
+    NhNetMallocStat st; int rc = -1;
+    memset(&st, 0, sizeof(st));
+    if (nh_net_malloc_stat) rc = nh_net_malloc_stat(&st);
+    nh_diag("NETPOOL %s: pool=%d lowest_free_ever=%d free_now=%d (rc=%d) sockets_made=%u max_fd=%d", why,
+            st.pool, st.maximum, st.free, rc, g_net_sockets_made, g_net_max_fd);
+}
+
+/* Persistent easy handles for the thumbnail workers (one per slot). Keeping a
+ * handle alive keeps its TLS session cache and its open keep-alive connection, so
+ * a batch no longer opens and tears down a TCP+TLS connection per image. */
+#define WORKER_SLOTS 8
+static CURL *g_worker_curl[WORKER_SLOTS];
+
 int http_init(void) {
     g_error[0] = 0;
     memprof_mark("curl-init-enter");
@@ -102,8 +131,27 @@ int http_init(void) {
     return 1;
 }
 
+/* Close every kept-alive connection. Must run while the inet stack is still up and
+ * before it is torn down: after a sceNet re-init socket numbers restart, and a stale
+ * handle closing "its" descriptor would close somebody else's socket. */
+void http_drop_connections(void) {
+    int i;
+    for (i = 0; i < WORKER_SLOTS; i++) {
+        if (g_worker_curl[i]) { curl_easy_cleanup(g_worker_curl[i]); g_worker_curl[i] = NULL; }
+    }
+    if (g_curl) {
+        curl_easy_cleanup(g_curl);
+        g_curl = curl_easy_init();
+        if (!g_curl) nh_diag("HTTP: curl_easy_init failed after dropping connections");
+    }
+    g_net_sockets_made = 0;
+    g_net_max_fd = 0;
+}
+
 void http_shutdown(void) {
+    int i;
     route_flush();
+    for (i = 0; i < WORKER_SLOTS; i++) if (g_worker_curl[i]) { curl_easy_cleanup(g_worker_curl[i]); g_worker_curl[i] = NULL; }
     if (g_curl) curl_easy_cleanup(g_curl);
     g_curl = NULL;
     curl_global_cleanup();
@@ -221,6 +269,7 @@ int http_cancel_xferinfo_flag(void *cp, curl_off_t dt, curl_off_t dn, curl_off_t
  * in a row, on the main-thread path. Logged so the next diag.log shows whether
  * the stack is wedged (see docs/CANCEL-AND-NET-RECOVERY.md). */
 static int g_blackholes;
+
 static unsigned int g_last_ok_ms;
 
 void http_set_activity(const char *what) {
@@ -569,6 +618,7 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
             rt->system_dns ? "" : " ip=", rt->system_dns ? "" : rt->ip, rt->full_trust ? "full" : "core",
             url ? url : "", (unsigned long)max_bytes, net_signal_percent());
     g_current_download_kbps = 0.0; g_current_bytes = 0; g_speed_last_ms = 0; g_speed_last_bytes = 0;
+    log_net_pool("before request");
     if (data) *data = NULL;
     if (len) *len = 0;
     if (status) *status = 0;
@@ -592,9 +642,8 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
     curl_easy_setopt(g_curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(g_curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     curl_easy_setopt(g_curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(g_curl, CURLOPT_FRESH_CONNECT, 1L);
-    curl_easy_setopt(g_curl, CURLOPT_FORBID_REUSE, 1L);
     curl_easy_setopt(g_curl, CURLOPT_TCP_NODELAY, 1L);
+    curl_easy_setopt(g_curl, CURLOPT_SOCKOPTFUNCTION, sockopt_cb);     /* keep-alive reuse is the default */
     curl_easy_setopt(g_curl, CURLOPT_WRITEFUNCTION, write_mem);
     curl_easy_setopt(g_curl, CURLOPT_WRITEDATA, &sink);
     curl_easy_setopt(g_curl, CURLOPT_ERRORBUFFER, errbuf);
@@ -612,6 +661,19 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
     }
 
     CURLcode rc = curl_easy_perform(g_curl);
+    long new_conns = 0;
+    curl_easy_getinfo(g_curl, CURLINFO_NUM_CONNECTS, &new_conns);
+    if (rc != CURLE_OK && rc != CURLE_ABORTED_BY_CALLBACK && new_conns == 0 && !http_cancelled()) {
+        /* The failure was on a kept-alive connection (server idle-closed it, NAT dropped it):
+         * not a routing problem. Redo once on a brand-new connection. */
+        nh_diag("HTTP reused connection failed (curl=%d %s); retrying on a fresh connection", (int)rc, curl_easy_strerror(rc));
+        free(sink.data); memset(&sink, 0, sizeof(sink)); sink.max_bytes = max_bytes;
+        memset(errbuf, 0, sizeof(errbuf));
+        curl_easy_setopt(g_curl, CURLOPT_FRESH_CONNECT, 1L);
+        curl_easy_setopt(g_curl, CURLOPT_FORBID_REUSE, 1L);
+        rc = curl_easy_perform(g_curl);
+        curl_easy_getinfo(g_curl, CURLINFO_NUM_CONNECTS, &new_conns);
+    }
     g_last_rc = rc;
     snprintf(g_last_err, sizeof(g_last_err), "%s", errbuf);
     if (trace) fclose(trace);
@@ -642,14 +704,16 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
         nh_diag("HTTP detail  ip=%s chunks=%u longest_gap_between_chunks=%ums avg=%.1fKB/s redirects=%ld os_errno=%ld signal=%d%% err=%s",
                 primary ? primary : "", g_chunks, g_maxgap_ms, t_tot > 0 ? (double)sink.bytes / 1024.0 / t_tot : 0.0, redirects, os_errno, net_signal_percent(), errbuf[0] ? errbuf : "none");
         if (rc == CURLE_OPERATION_TIMEDOUT) nh_diag("HTTP note  timed out: connect timeout is 15s, whole-transfer timeout 45s");
-        if (rc != CURLE_OK && t_conn <= 0.0) nh_diag("HTTP note  never reached TCP connect (DNS failed, blocked, or no route) after %ums", wall);
-        else if (rc != CURLE_OK && t_tls <= 0.0) nh_diag("HTTP note  TCP connected but TLS handshake did not complete");
-        if (rc != CURLE_OK && rc != CURLE_ABORTED_BY_CALLBACK && t_conn <= 0.0 && t_dns <= 0.05) {
+        if (new_conns == 0 && rc == CURLE_OK) nh_diag("HTTP note  reused kept-alive connection");
+        if (rc != CURLE_OK && new_conns > 0 && t_conn <= 0.0) nh_diag("HTTP note  never reached TCP connect (DNS failed, blocked, or no route) after %ums", wall);
+        else if (rc != CURLE_OK && new_conns > 0 && t_tls <= 0.0) nh_diag("HTTP note  TCP connected but TLS handshake did not complete");
+        if (rc != CURLE_OK && rc != CURLE_ABORTED_BY_CALLBACK && new_conns > 0 && t_conn <= 0.0 && t_dns <= 0.05) {
             /* name lookup was instant (pinned IP) yet TCP never completed */
             g_blackholes++;
             nh_diag("NETDIAG connect black-hole #%d in a row; last main-thread success %us ago", g_blackholes,
                     g_last_ok_ms ? (nh_ms() - g_last_ok_ms) / 1000u : 0u);
             net_log_state("at black-hole");
+            log_net_pool("at black-hole");
         }
     }
     if (psp_resolve) curl_slist_free_all(psp_resolve);
@@ -747,9 +811,10 @@ static size_t write_parallel_mem(void *ptr, size_t size, size_t nmemb, void *use
     return n;
 }
 
-static int parallel_get_once(const char *url, unsigned char **data, size_t *len,
+static int parallel_get_once(int slot, const char *url, unsigned char **data, size_t *len,
                              size_t max_bytes, long *status, Route *rt,
                              int *curl_code, char *error, size_t error_cap) {
+    int owned;
     CURL *easy = NULL;
     struct curl_slist *psp_resolve = NULL;
     ParallelMemSink sink;
@@ -774,7 +839,14 @@ static int parallel_get_once(const char *url, unsigned char **data, size_t *len,
         if (error && error_cap) snprintf(error, error_cap, "Cancelled");
         return 0;
     }
-    easy = curl_easy_init();
+    owned = (slot >= 0 && slot < WORKER_SLOTS);
+    if (owned) {
+        if (!g_worker_curl[slot]) g_worker_curl[slot] = curl_easy_init();
+        easy = g_worker_curl[slot];
+        if (easy) curl_easy_reset(easy);      /* drops options, keeps the open connection + TLS sessions */
+    } else {
+        easy = curl_easy_init();
+    }
     if (!easy) {
         if (error && error_cap) snprintf(error, error_cap, "curl_easy_init failed");
         return 0;
@@ -792,9 +864,8 @@ static int parallel_get_once(const char *url, unsigned char **data, size_t *len,
     curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(easy, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(easy, CURLOPT_FRESH_CONNECT, 1L);
-    curl_easy_setopt(easy, CURLOPT_FORBID_REUSE, 1L);
     curl_easy_setopt(easy, CURLOPT_TCP_NODELAY, 1L);
+    curl_easy_setopt(easy, CURLOPT_SOCKOPTFUNCTION, sockopt_cb);
     /* Workers never touch the pad or the screen: the main thread latches
      * Triangle into g_cancel and this callback only reads that flag. */
     curl_easy_setopt(easy, CURLOPT_NOPROGRESS, 0L);
@@ -809,6 +880,18 @@ static int parallel_get_once(const char *url, unsigned char **data, size_t *len,
     curl_easy_setopt(easy, CURLOPT_CAINFO, route_ca_path(rt->full_trust));
 
     rc = curl_easy_perform(easy);
+    {
+        long nconn = 0;
+        curl_easy_getinfo(easy, CURLINFO_NUM_CONNECTS, &nconn);
+        if (rc != CURLE_OK && rc != CURLE_ABORTED_BY_CALLBACK && nconn == 0 && !http_cancelled()) {
+            /* dead kept-alive connection: redo once on a fresh one */
+            free(sink.data); memset(&sink, 0, sizeof(sink)); sink.max_bytes = max_bytes;
+            memset(errbuf, 0, sizeof(errbuf));
+            curl_easy_setopt(easy, CURLOPT_FRESH_CONNECT, 1L);
+            curl_easy_setopt(easy, CURLOPT_FORBID_REUSE, 1L);
+            rc = curl_easy_perform(easy);
+        }
+    }
     curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &code);
     {
         char *primary = NULL;
@@ -817,7 +900,7 @@ static int parallel_get_once(const char *url, unsigned char **data, size_t *len,
     }
     if (status) *status = code;
     if (curl_code) *curl_code = (int)rc;
-    curl_easy_cleanup(easy);
+    if (!owned) curl_easy_cleanup(easy);
     if (psp_resolve) curl_slist_free_all(psp_resolve);
 
     if (rc != CURLE_OK) {
@@ -845,7 +928,7 @@ static int parallel_get_once(const char *url, unsigned char **data, size_t *len,
 
 int http_get_to_memory_threaded(const char *url, unsigned char **data, size_t *len,
                                 size_t max_bytes, long *status, int *fallback_worked,
-                                int *curl_code, char *error, size_t error_cap) {
+                                int *curl_code, char *error, size_t error_cap, int slot) {
     int h = route_host_index(url), ok = 0;
     int local_code = (int)CURLE_FAILED_INIT;
     RouteIter it;
@@ -866,11 +949,11 @@ int http_get_to_memory_threaded(const char *url, unsigned char **data, size_t *l
      * the main thread before the batch starts). */
     route_iter_begin(&it, h, 0);
     while (route_iter_next(&it, &r)) {
-        ok = parallel_get_once(url, data, len, max_bytes, status, &r,
+        ok = parallel_get_once(slot, url, data, len, max_bytes, status, &r,
                                &local_code, error, error_cap);
         if (!ok && !r.full_trust && is_trust_miss((CURLcode)local_code, error)) {
             r.full_trust = 1;
-            ok = parallel_get_once(url, data, len, max_bytes, status, &r,
+            ok = parallel_get_once(slot, url, data, len, max_bytes, status, &r,
                                    &local_code, error, error_cap);
         }
         route_report(h, &r, ok);

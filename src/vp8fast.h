@@ -61,6 +61,7 @@ int vp8f_decode_arena(const uint8_t *vp8, size_t size, int skip_loop_filter, Vp8
                       void *arena, size_t arena_size, const char **err_out);
 size_t vp8f_arena_bytes(int w, int h);
 /* Initialise the shared lookup tables (main CPU, before any ME job). */
+int vp8f_tables_ready(void);   /* 1 once vp8f_prepare() ran and is visible to the caller */
 void vp8f_prepare(void);
 
 void vp8f_free(Vp8Frame *frame);

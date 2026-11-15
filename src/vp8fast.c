@@ -1140,6 +1140,7 @@ size_t vp8f_arena_bytes(int w, int h) {
 }
 
 void vp8f_prepare(void) { init_tables(); }
+int vp8f_tables_ready(void) { return g_tables_ready; }
 
 
 void vp8f_free(Vp8Frame *f) {

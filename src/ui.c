@@ -280,7 +280,8 @@ void ui_fill_rect_alpha(int x,int y,int w,int h,uint32_t color){
     unsigned int sr=(color>>16)&0xFFU,sg=(color>>8)&0xFFU,sb=color&0xFFU;
     if(!fb||w<=0||h<=0||a==0)return;
     if(x<0){w+=x;x=0;}if(y<0){h+=y;y=0;}
-    if(x+w>SCREEN_W)w=SCREEN_W-x;if(y+h>SCREEN_H)h=SCREEN_H-y;
+    if(x+w>SCREEN_W)w=SCREEN_W-x;
+    if(y+h>SCREEN_H)h=SCREEN_H-y;
     if(w<=0||h<=0)return;
     if(a==255U){ui_fill_rect(x,y,w,h,color|0xFF000000U);return;}
     for(int yy=0;yy<h;yy++){
@@ -996,22 +997,25 @@ static const unsigned char danzeff_chars[4][3][3][4]={
 static void danzeff_draw_keychar(int bx,int by,int w,int h,unsigned char ch,
                                 int position,uint32_t color){
     char label[4];
-    int tw,x,y;
+    int scale,tw,gh,x,y;
     if(!ch)strcpy(label,"-");
     else if(ch=='\b')strcpy(label,"DEL");
     else if(ch==' ')strcpy(label,"SP");
     else{label[0]=(char)ch;label[1]=0;}
-    tw=font_width(1,label);
+    /* Typeable characters are drawn at 2x; DEL / SP / the empty-slot dash stay small. */
+    scale=(ch && ch!='\b' && ch!=' ')?2:1;
+    tw=font_width(scale,label);
+    gh=11*scale;
     if(position==0){                 /* Triangle: top */
-        x=bx+(w-tw)/2;y=by+1;
+        x=bx+(w-tw)/2;y=by+3;
     }else if(position==1){           /* Square: left */
-        x=bx+2+(24-tw)/2;y=by+(h-11)/2;
+        x=bx+4+(30-tw)/2;y=by+(h-gh)/2;
     }else if(position==2){           /* Cross: bottom */
-        x=bx+(w-tw)/2;y=by+h-12;
+        x=bx+(w-tw)/2;y=by+h-3-gh;
     }else{                           /* Circle: right */
-        x=bx+w-26+(24-tw)/2;y=by+(h-11)/2;
+        x=bx+w-4-30+(30-tw)/2;y=by+(h-gh)/2;
     }
-    font_draw(x,y,1,label,color);
+    font_draw(x,y,scale,label,color);
 }
 
 static int ui_text_input_danzeff(const char *title,char *buf,size_t cap){
@@ -1049,7 +1053,7 @@ static int ui_text_input_danzeff(const char *title,char *buf,size_t cap){
         ui_clear(UI_COLOR_BG);
         font_draw(10,8,1,title?title:"SEARCH",UI_COLOR_ALT);
         ui_fill_rect(8,22,464,1,UI_COLOR_LINE);
-        ui_fill_rect_alpha(12,30,456,34,0xA8000000);
+        ui_fill_rect_alpha(12,28,456,34,0xA8000000);
         {
             char edit[128],shown[128];
             size_t left=cursor,right=len-cursor;
@@ -1057,23 +1061,27 @@ static int ui_text_input_danzeff(const char *title,char *buf,size_t cap){
             memcpy(edit,buf,left);edit[left]='|';
             memcpy(edit+left+1,buf+cursor,right);edit[left+right+1]=0;
             fit_ellipsis(shown,sizeof(shown),edit,424,1);
-            font_draw_box(20,42,424,1,shown,UI_COLOR_FG,0);
+            font_draw_box(20,40,424,1,shown,UI_COLOR_FG,0);
         }
         {
             const char *mode_label = mode ? (shift ? "DANZEFF / EXTRA SYMBOLS" : "DANZEFF / NUMBERS")
                                           : (shift ? "DANZEFF / UPPERCASE" : "DANZEFF / LETTERS");
-            font_draw(20,74,1,mode_label,UI_COLOR_ALT);
+            font_draw(20,66,1,mode_label,UI_COLOR_ALT);
         }
         for(int y=0;y<3;y++)for(int x=0;x<3;x++){
-            int bx=27+x*143,by=96+y*42,active=(x==sx&&y==sy);
-            ui_fill_rect_alpha(bx,by,136,36,active?0xD0445668:0x90000000);
-            ui_outline_rect(bx,by,136,36,active?UI_COLOR_ACCENT:UI_COLOR_LINE);
+            enum{CELL_W=136,CELL_H=50,CELL_PITCH=54,GRID_Y=83};
+            int bx=27+x*143,by=GRID_Y+y*CELL_PITCH,active=(x==sx&&y==sy);
+            /* Selected cell: solid yellow with black letters (about 19:1 contrast) and a
+             * white double border; other cells stay dark with white letters. */
+            ui_fill_rect_alpha(bx,by,CELL_W,CELL_H,active?UI_COLOR_ALT:0x90000000);
+            ui_outline_rect(bx,by,CELL_W,CELL_H,active?UI_COLOR_FG:UI_COLOR_LINE);
+            if(active)ui_outline_rect(bx+1,by+1,CELL_W-2,CELL_H-2,UI_COLOR_FG);
             const unsigned char *keys=danzeff_chars[mode*2+(shift?1:0)][y][x];
-            uint32_t key_color=active?UI_COLOR_ACCENT:UI_COLOR_FG;
-            danzeff_draw_keychar(bx,by,136,36,keys[0],0,key_color); /* Triangle */
-            danzeff_draw_keychar(bx,by,136,36,keys[1],1,key_color); /* Square */
-            danzeff_draw_keychar(bx,by,136,36,keys[2],2,key_color); /* Cross */
-            danzeff_draw_keychar(bx,by,136,36,keys[3],3,key_color); /* Circle */
+            uint32_t key_color=active?UI_COLOR_BG:UI_COLOR_FG;
+            danzeff_draw_keychar(bx,by,CELL_W,CELL_H,keys[0],0,key_color); /* Triangle */
+            danzeff_draw_keychar(bx,by,CELL_W,CELL_H,keys[1],1,key_color); /* Square */
+            danzeff_draw_keychar(bx,by,CELL_W,CELL_H,keys[2],2,key_color); /* Cross */
+            danzeff_draw_keychar(bx,by,CELL_W,CELL_H,keys[3],3,key_color); /* Circle */
         }
         ui_fill_rect(0,FOOT_Y,480,FOOT_H,UI_COLOR_BG);
         ui_fill_rect(0,FOOT_Y,480,1,UI_COLOR_LINE);
@@ -1178,8 +1186,10 @@ void ui_read_input(uint32_t *pressed,uint32_t *held,int *analog_x,int *analog_y)
     free_memory_refresh_if_due(0);
     sceCtrlReadBufferPositive(&pad,1);
     uint32_t now=pad.Buttons;
-    if(pressed)*pressed=now&~g_last_buttons;if(held)*held=now;
-    if(analog_x)*analog_x=(int)pad.Lx-128;if(analog_y)*analog_y=(int)pad.Ly-128;
+    if(pressed)*pressed=now&~g_last_buttons;
+    if(held)*held=now;
+    if(analog_x)*analog_x=(int)pad.Lx-128;
+    if(analog_y)*analog_y=(int)pad.Ly-128;
     g_last_buttons=now;
 }
 void ui_wait_exit(void){ui_wait_buttons_released();for(;;){SceCtrlData pad;sceCtrlReadBufferPositive(&pad,1);free_memory_refresh_if_due(0);if(pad.Buttons&PSP_CTRL_TRIANGLE){sceKernelDelayThread(120000);return;}sceKernelDelayThread(30000);}}

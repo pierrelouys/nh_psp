@@ -13,6 +13,7 @@
 #define PLAT_WB(p, n) sceKernelDcacheWritebackRange((void *)(p), (unsigned)(n))
 #define PLAT_WBINV(p, n) sceKernelDcacheWritebackInvalidateRange((void *)(p), (unsigned)(n))
 #define PLAT_INV(p, n) sceKernelDcacheInvalidateRange((void *)(p), (unsigned)(n))
+#define PLAT_WBINV_ALL() sceKernelDcacheWritebackInvalidateAll()
 #define PLAT_SYNC() asm volatile("sync" ::: "memory")
 #define PLAT_DELAY_US(us) sceKernelDelayThread(us)
 #define PLAT_NOW_MS() ((unsigned int)(sceKernelGetSystemTimeLow() / 1000u))
@@ -22,10 +23,12 @@
 #include <time.h>
 #include <unistd.h>
 #define nh_diag(...) do { if (getenv("DIAG")) { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } while (0)
+#define nh_fatal(...) do { fprintf(stderr, "FATAL: "); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); abort(); } while (0)
 #define PLAT_UC(p) ((volatile void *)(p))
 #define PLAT_WB(p, n) ((void)(p), (void)(n))
 #define PLAT_WBINV(p, n) ((void)(p), (void)(n))
 #define PLAT_INV(p, n) ((void)(p), (void)(n))
+#define PLAT_WBINV_ALL() ((void)0)
 #define PLAT_SYNC() __sync_synchronize()
 #define PLAT_DELAY_US(us) usleep(us)
 static unsigned int plat_now_ms(void) {
@@ -106,8 +109,7 @@ struct MeTicket {
     unsigned int t0, timeout_ms;
 };
 
-static int g_state;                  /* 0 untried, 1 running, -1 unavailable */
-static int g_dead;
+static int g_state;                  /* 0 untried, 1 running (any failure is fatal, see nh_fatal) */
 static MeTicket *g_inflight;
 static unsigned int g_last_ms;
 static uint32_t g_seq;
@@ -115,8 +117,11 @@ static uint32_t g_seq;
 int me_start(void) {
     unsigned int t0;
     if (g_state) return g_state > 0;
-    g_state = -1;
+    g_state = -1;      /* only reached again if me_start() is called twice mid-init */
     mecodec_prepare();
+    /* The tables above (VP8 clip/zigzag data, the Lanczos kernel LUT) were just written by this CPU
+     * and may still sit dirty in its write-back D-cache; the ME reads RAM. Push them out. */
+    PLAT_WBINV_ALL();
     PLAT_WBINV(&g_mbox_store, sizeof(g_mbox_store));
     g_mbox = (volatile MeMbox *)PLAT_UC(&g_mbox_store);
     memset((void *)g_mbox, 0, sizeof(g_mbox_store));
@@ -125,28 +130,22 @@ int me_start(void) {
     {
         int rc = meLibDefaultInit();
         nh_diag("ME: meLibDefaultInit returned %d", rc);
-        if (rc < 0) {
-            nh_diag("ME: custom core init failed rc=%d (needs custom firmware; kcall.prx must be writable next to the EBOOT)", rc);
-            return 0;
-        }
-        if (rc != ME_CORE_T2_IMG_TABLE && rc != ME_CORE_IMG_TABLE) {
-            nh_diag("ME: unsupported ME image table %d", rc);
-            return 0;
-        }
+        if (rc < 0)
+            nh_fatal("ME: custom core init failed rc=%d (needs custom firmware; kcall.prx must be writable next to the EBOOT)", rc);
+        if (rc != ME_CORE_T2_IMG_TABLE && rc != ME_CORE_IMG_TABLE)
+            nh_fatal("ME: unsupported ME image table %d", rc);
     }
 #else
     {
         pthread_t th;
-        if (pthread_create(&th, NULL, sim_worker, NULL) != 0) return 0;
+        if (pthread_create(&th, NULL, sim_worker, NULL) != 0) nh_fatal("ME: could not start the simulated worker");
         pthread_detach(th);
     }
 #endif
     t0 = PLAT_NOW_MS();
     while (g_mbox->magic != ME_MAGIC) {
-        if (PLAT_NOW_MS() - t0 > 1500u) {
-            nh_diag("ME: worker did not answer, Media Engine decode disabled");
-            return 0;
-        }
+        if (PLAT_NOW_MS() - t0 > 1500u)
+            nh_fatal("ME: worker did not answer within 1500 ms after init");
         PLAT_DELAY_US(1000);
     }
     g_state = 1;
@@ -154,7 +153,7 @@ int me_start(void) {
     return 1;
 }
 
-int me_active(void) { return g_state > 0 && !g_dead; }
+int me_active(void) { return g_state > 0; }
 int me_busy(void) { return g_inflight != NULL; }
 void me_shutdown(void) { /* the ME keeps polling; nothing to release */ }
 unsigned int me_last_job_ms(void) { return g_last_ms; }
@@ -184,15 +183,12 @@ MeTicket *me_job_begin(const MeProbe *probe, const unsigned char *data, size_t l
     arena_bytes = mecodec_arena_bytes(probe, tw, th, opt);
     out_bytes = (size_t)tw * (size_t)th * 4u;
     t = (MeTicket *)calloc(1, sizeof(*t));
-    if (!t) return NULL;
+    if (!t) nh_fatal("ME: out of memory for a job ticket");
     out = guarded_alloc(out_bytes, &t->out_raw, &out_off);
     arena = out ? guarded_alloc(arena_bytes, &t->arena_raw, &arena_off) : NULL;
-    if (!out || !arena) {
-        free(t->out_raw);
-        free(t->arena_raw);
-        free(t);
-        return NULL;
-    }
+    if (!out || !arena)
+        nh_fatal("ME: out of memory for job buffers (arena %lu + output %lu bytes)",
+                 (unsigned long)arena_bytes, (unsigned long)out_bytes);
     t->out_off = out_off;
     t->out_bytes = out_bytes;
 
@@ -217,6 +213,7 @@ MeTicket *me_job_begin(const MeProbe *probe, const unsigned char *data, size_t l
     j->out = (uintptr_t)out;
     j->ok = 0;
     j->err = 0;
+    j->stage = 0;
     t->seq = ++g_seq;
     t->t0 = PLAT_NOW_MS();
     {
@@ -237,31 +234,22 @@ MeTicket *me_job_begin(const MeProbe *probe, const unsigned char *data, size_t l
 int me_job_poll(MeTicket *t, uint32_t **pixels, const char **err) {
     unsigned int now;
     volatile MeJobDesc *j;
-    if (!t || t != g_inflight) { if (err) *err = "ME: bad ticket"; return -1; }
+    if (!t || t != g_inflight) nh_fatal("ME: poll of a ticket that is not in flight");
     now = PLAT_NOW_MS();
     if (g_mbox->done != t->seq) {
-        if (now - t->t0 > t->timeout_ms) {
-            /* The ME may still be writing: never reuse or free its buffers. */
-            g_dead = 1;
-            g_inflight = NULL;
-            g_last_ms = now - t->t0;
-            nh_diag("ME: job timed out after %ums, Media Engine decode disabled for this session", g_last_ms);
-            if (err) *err = "Media Engine decode timed out";
-            free(t);
-            return -1;
-        }
+        if (now - t->t0 > t->timeout_ms)
+            nh_fatal("ME: job timed out after %ums (limit %ums, seq %u, in=%lu bytes, src %dx%d -> %dx%d, opt=%d, stage=%u)",
+                     now - t->t0, t->timeout_ms, (unsigned)t->seq,
+                     (unsigned long)g_mbox->job.in_len, (int)g_mbox->job.w, (int)g_mbox->job.h,
+                     (int)g_mbox->job.tw, (int)g_mbox->job.th, (int)g_mbox->job.opt, (unsigned)g_mbox->job.stage);
         return 0;
     }
     j = &g_mbox->job;
     g_last_ms = now - t->t0;
     g_inflight = NULL;
     free(t->arena_raw);
-    if (!j->ok) {
-        if (err) *err = j->err ? (const char *)j->err : "Media Engine decode failed";
-        free(t->out_raw);
-        free(t);
-        return -1;
-    }
+    if (!j->ok)
+        nh_fatal("ME: job failed at stage %u: %s", (unsigned)j->stage, j->err ? (const char *)j->err : "no error text from the ME");
     PLAT_INV((uint8_t *)t->out_raw + t->out_off, t->out_bytes);
     /* move the pixels down to the start of the malloc block so the caller can free() it */
     memmove(t->out_raw, (uint8_t *)t->out_raw + t->out_off, t->out_bytes);

@@ -31,5 +31,6 @@ int imgscale_plane_e(const uint8_t *src, int sstride, int sw, int sh,
                      float ex, float ey, Bump *bp);
 /* Build shared lookup data on the main CPU before any Media Engine job. */
 void imgscale_prepare(void);
+int imgscale_lut_ready(void);   /* 1 once imgscale_prepare() ran and is visible to the caller */
 size_t imgscale_arena_bytes(int sw, int sh, int dw, int dh);
 #endif

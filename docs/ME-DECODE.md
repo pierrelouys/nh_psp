@@ -2,8 +2,10 @@
 
 Goal: while the main CPU decodes (or runs TLS for) one image, the Media Engine
 decodes another. Built on `third_party/psp-media-engine-custom-core`
-(vendored, MIT) - **custom firmware only**; everywhere else the app silently
-uses the CPU decoders exactly as before.
+(vendored, MIT) - **custom firmware only**. There are no fallbacks: any ME failure
+(init, hang, failed job, out of memory) is logged as `FATAL:` in `diag.log` and the app crashes on purpose
+(`nh_fatal`). Images the ME cannot handle by design (PNG, GIF, progressive JPEG, ...) still use the CPU
+decoders; that is routing, not recovery.
 
 ## What runs where
 
@@ -31,12 +33,10 @@ is byte-identical to the CPU path.
   after completion; the ME flushes its whole D-cache before and after a job;
 * one job in flight; `image_async_begin()` returns NULL when the ME is busy or
   cannot take the image -> the caller decodes on the CPU;
-* a job that does not finish within 12 s (+6 s/Mpx) marks the ME dead for the
-  session (its buffers are leaked on purpose, it may still write to them) and
-  the image is decoded on the CPU;
-* start-up: PPSSPP/emulator is detected and skipped; `meLibDefaultInit()`
-  failure (OFW, read-only `kcall.prx` location, unknown ME table) is logged and
-  the CPU path is used.
+* a job that does not finish within 12 s (+6 s/Mpx) is fatal (`FATAL: ME: job timed out ...`), as is a job
+  that reports failure;
+* start-up: PPSSPP/emulator is not special-cased; `meLibDefaultInit()` failure (OFW, read-only `kcall.prx`
+  location, unknown ME table) or an ME worker that does not answer is fatal (`nh_fatal`).
 
 ## Where it is used
 
@@ -47,6 +47,18 @@ is byte-identical to the CPU path.
   ME speed is not worse than 1.25x the CPU speed (ms per megapixel, running
   estimates; every 8th decode runs on the CPU to keep its estimate fresh) and
   the calling thread sleeps instead of burning CPU.
+
+## Shared tables and the D-cache (why the first full-quality decode used to hang)
+
+The VP8 tables and the Lanczos kernel LUT are built once on the main CPU (`mecodec_prepare()`), then only
+*read* by the ME. The main CPU's D-cache is write-back and the ME reads RAM, so `me_start()` now calls
+`sceKernelDcacheWritebackInvalidateAll()` after preparing them. Before that, the ME could see an empty
+table and `g_lut_ready == 0` and would build the LUT itself (2050 `sinf()` calls and global writes on a core
+that must not do either), which only the Lanczos (`opt=0`) path needs; the box path of `opt=1` never touches
+it. `mecodec_run()` refuses to start unless `mecodec_tables_ready()`, and the ME never builds the LUT.
+
+Every job records a progress `stage` in the (uncached) mailbox, printed in the `FATAL:` line: 1 decoding
+(incl. loop filter), 2/3/4 scaling Y/U/V (JPEG: 20+plane), 5 colour convert, 6 finished.
 
 ## sceJpeg and the 0x80650020 failures
 
@@ -64,7 +76,7 @@ work), so JPEG goes through `jpegfast` on the ME instead.
     make                 # builds third_party/me-core-install first (cmake + xxd + pspdev)
     make ME_DECODE=0     # no ME code at all (stubs)
 
-CI tries the ME build and falls back to `ME_DECODE=0` with a warning.
+CI builds with the ME and fails if that build fails; there is no CPU-only fallback build.
 `kcall.prx` is written next to the EBOOT at first use (as in the library's
 README); under PSPLink (`host0:`) that may fail -> ME disabled, logged.
 

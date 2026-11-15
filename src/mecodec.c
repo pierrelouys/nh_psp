@@ -10,6 +10,8 @@ void mecodec_prepare(void) {
     imgscale_prepare();
 }
 
+int mecodec_tables_ready(void) { return vp8f_tables_ready() && imgscale_lut_ready(); }
+
 int mecodec_probe(const uint8_t *data, size_t len, MeProbe *p) {
     Vp8WebpInfo wi;
     JpegInfo ji;
@@ -56,36 +58,43 @@ static void run_webp(MeJobDesc *d) {
         SET_ERR(d, "mecodec: not a lossy WebP");
         return;
     }
+    d->stage = 1;
     if (!vp8f_decode_arena(wi.vp8, wi.vp8_size, (int)d->opt, &f,
                            bump.p, bump.left, &err)) {
         SET_ERR(d, err ? err : "VP8 decode failed");
         return;
     }
-    /* the decoder consumed its share from the front of the arena; take the rest */
+    /* The decoder consumed its share from the front of the arena; take the rest. vp8f_arena_bytes()
+     * is not a multiple of 16 (it depends on the width in macroblocks), so the remainder has to be
+     * re-aligned: the scalers below keep int / int32 / size_t arrays in it, and the ME raises an
+     * address error on a misaligned word access instead of tolerating it like the host does. */
     {
         size_t used = vp8f_arena_bytes((int)d->w, (int)d->h);
-        if (used > bump.left) { SET_ERR(d, "mecodec: arena too small"); return; }
-        bump.p += used; bump.left -= used;
+        if (used + 16U > bump.left) { SET_ERR(d, "mecodec: arena too small"); return; }
+        bump_init(&bump, bump.p + used, bump.left - used);
     }
     if (tw == f.width && th == f.height) {
+        d->stage = 5;
         vp8f_to_native(&f, 0, f.height, out, tw);
     } else {
         int cw = (f.width + 1) / 2, ch = (f.height + 1) / 2, y;
         size_t plane = (size_t)tw * (size_t)th;
         uint8_t *planes = (uint8_t *)bump_alloc(&bump, plane * 3U);
         if (!planes ||
-            !imgscale_plane_b(f.y, f.y_stride, f.width, f.height, planes, tw, tw, th, IMGSCALE_AUTO, &bump) ||
-            !imgscale_plane_e(f.u, f.uv_stride, cw, ch, planes + plane, tw, tw, th, IMGSCALE_AUTO,
-                              (float)f.width * 0.5f, (float)f.height * 0.5f, &bump) ||
-            !imgscale_plane_e(f.v, f.uv_stride, cw, ch, planes + 2 * plane, tw, tw, th, IMGSCALE_AUTO,
-                              (float)f.width * 0.5f, (float)f.height * 0.5f, &bump)) {
-            SET_ERR(d, "mecodec: scale workspace too small");
+            (d->stage = 2, !imgscale_plane_b(f.y, f.y_stride, f.width, f.height, planes, tw, tw, th, IMGSCALE_AUTO, &bump)) ||
+            (d->stage = 3, !imgscale_plane_e(f.u, f.uv_stride, cw, ch, planes + plane, tw, tw, th, IMGSCALE_AUTO,
+                              (float)f.width * 0.5f, (float)f.height * 0.5f, &bump)) ||
+            (d->stage = 4, !imgscale_plane_e(f.v, f.uv_stride, cw, ch, planes + 2 * plane, tw, tw, th, IMGSCALE_AUTO,
+                              (float)f.width * 0.5f, (float)f.height * 0.5f, &bump))) {
+            SET_ERR(d, "mecodec: scale failed (workspace too small, or the Lanczos table is not visible to the ME)");
             return;
         }
+        d->stage = 5;
         for (y = 0; y < th; ++y)
             vp8f_yuv444_row_to_native(planes + (size_t)y * tw, planes + plane + (size_t)y * tw,
                                       planes + 2 * plane + (size_t)y * tw, out + (size_t)y * tw, tw);
     }
+    d->stage = 6;
     d->ok = 1;
 }
 
@@ -100,6 +109,7 @@ static void run_jpeg(MeJobDesc *d) {
     ji.width = (int)d->w; ji.height = (int)d->h; ji.ncomp = 3;
     used = jpegf_arena_bytes(&ji, (int)d->opt);
     if (used > d->arena_size) { SET_ERR(d, "mecodec: arena too small"); return; }
+    d->stage = 1;
     if (!jpegf_decode((const uint8_t *)d->in, d->in_len, (int)d->opt, &jp,
                       (void *)d->arena, used, &err)) {
         SET_ERR(d, err ? err : "JPEG decode failed");
@@ -110,24 +120,35 @@ static void run_jpeg(MeJobDesc *d) {
         size_t plane = (size_t)tw * (size_t)th;
         uint8_t *planes = (uint8_t *)bump_alloc(&bump, plane * (size_t)jp.ncomp);
         if (!planes) { SET_ERR(d, "mecodec: scale workspace too small"); return; }
-        for (i = 0; i < jp.ncomp; ++i)
+        for (i = 0; i < jp.ncomp; ++i) {
+            d->stage = 20u + (uint32_t)i;
             if (!imgscale_plane_e(jp.plane[i], jp.stride[i], jp.cw[i], jp.ch[i], planes + (size_t)i * plane,
                                   tw, tw, th, IMGSCALE_AUTO, jp.ex[i], jp.ey[i], &bump)) {
-                SET_ERR(d, "mecodec: scale workspace too small");
+                SET_ERR(d, "mecodec: scale failed (workspace too small, or the Lanczos table is not visible to the ME)");
                 return;
             }
+        }
+        d->stage = 5;
         for (y = 0; y < th; ++y)
             jpegf_yuv444_row_to_native(planes + (size_t)y * tw,
                                        jp.ncomp == 3 ? planes + plane + (size_t)y * tw : NULL,
                                        jp.ncomp == 3 ? planes + 2 * plane + (size_t)y * tw : NULL,
                                        out + (size_t)y * tw, tw);
     }
+    d->stage = 6;
     d->ok = 1;
 }
 
 void mecodec_run(MeJobDesc *d) {
     d->ok = 0;
     d->err = 0;
+    d->stage = 0;
+    if (!mecodec_tables_ready()) {
+        /* mecodec_prepare() ran on the main CPU but its result is not visible here (D-cache not
+         * written back). Never rebuild the tables on the ME: report it. */
+        SET_ERR(d, "mecodec: VP8/Lanczos tables not visible to the ME (main-CPU cache not written back)");
+        return;
+    }
     if (d->kind == MECODEC_WEBP) run_webp(d);
     else if (d->kind == MECODEC_JPEG) run_jpeg(d);
     else SET_ERR(d, "mecodec: unknown kind");

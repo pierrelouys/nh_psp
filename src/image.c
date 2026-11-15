@@ -1414,12 +1414,7 @@ int image_async_poll(ImageAsync *a, uint32_t **pixels, int *w, int *h) {
     if (!a) return -1;
     r = me_job_poll(a->ticket, &px, &err);
     if (r == 0) return 0;
-    if (r < 0) {
-        image_set_error("Media Engine decode failed: %s", err ? err : "unknown");
-        nh_diag("ME job FAILED after %ums: %s", me_last_job_ms(), image_last_error());
-        free(a);
-        return -1;
-    }
+    if (r < 0) nh_fatal("ME: unexpected poll result %d (%s)", r, err ? err : "no text");   /* me_host.c is already fatal on every failure */
     nh_diag("ME job ok in %ums (%.1f ms/Mpx)", me_last_job_ms(),
             (double)me_last_job_ms() / (a->mpx > 0.0 ? a->mpx : 1.0));
     if (pixels) *pixels = px; else free(px);
@@ -1431,8 +1426,8 @@ int image_async_poll(ImageAsync *a, uint32_t **pixels, int *w, int *h) {
 }
 
 /* Synchronous use of the ME from image_load_memory(). Returns 1 = decoded,
- * 0 = not eligible / ME busy (the CPU decodes), -1 = the ME job failed (the
- * decode fails; the error is in image_last_error()). */
+ * 0 = not eligible for the ME (PNG, progressive JPEG, ...) or the ME is busy with another
+ * job. A failed ME job never returns: me_host.c crashes the app (nh_fatal). */
 static int image_try_me_sync(const unsigned char *data, size_t len, uint32_t **pixels, int *w, int *h,
                              int max_w, int max_h) {
     ImageAsync *a;

@@ -35,6 +35,23 @@ void nh_diag(const char *fmt, ...) {
     va_end(ap);
 }
 
+void nh_fatal(const char *fmt, ...) {
+    va_list ap;
+    FILE *fp;
+    if (g_fp) { fclose(g_fp); g_fp = NULL; }
+    fp = fopen(nh_path("diag.log"), "ab");      /* always, whatever the Logging setting says */
+    if (fp) {
+        fprintf(fp, "[%8u ms] FATAL: ", nh_ms());
+        va_start(ap, fmt);
+        vfprintf(fp, fmt, ap);
+        va_end(ap);
+        fputc('\n', fp);
+        fflush(fp);
+        fclose(fp);
+    }
+    for (;;) __builtin_trap();                  /* MIPS `break`: exception / crash screen / PSPLink register dump */
+}
+
 void nh_diag_mem(const char *tag) {
     uint32_t free_bytes = 0;
     if (ui_free_memory_get(&free_bytes))

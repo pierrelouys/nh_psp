@@ -122,6 +122,7 @@ void net_log_state(const char *why) {
 int net_full_reset(void) {
     int r, state = 0;
     nh_diag("NETRESET begin: Apctl down, sceNet* term, sceNet* init");
+    http_drop_connections();   /* close kept-alive sockets while the stack that owns them still exists */
     net_log_state("before reset");
     sceNetApctlDisconnect();
     for (int i = 0; i < 30; ++i) {
