@@ -110,6 +110,14 @@ int font_width(int scale, const char *s);
 int image_load_fit(const char *path, uint32_t **pixels, int *w, int *h);
 int image_load_memory(const unsigned char *data, size_t len, uint32_t **pixels, int *w, int *h, int max_w, int max_h);
 void image_decode_batch_begin(void);
+/* Media Engine offload: start decoding on the ME (returns NULL if it is busy,
+ * unavailable or cannot take this image - decode on the CPU then). `data` must
+ * stay valid until image_async_poll() returns non-zero. poll: 0 pending,
+ * 1 ok (pixels malloc'd), -1 failed (image_last_error()). */
+int me_start(void);   /* Media Engine decode offload; 1 = running (see me_host.h) */
+typedef struct ImageAsync ImageAsync;
+ImageAsync *image_async_begin(const unsigned char *data, size_t len, int max_w, int max_h);
+int image_async_poll(ImageAsync *a, uint32_t **pixels, int *w, int *h);
 void image_decode_batch_end(void);
 const char *image_detect_type(const unsigned char *data, size_t len);
 const char *image_last_error(void);

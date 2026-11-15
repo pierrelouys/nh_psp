@@ -19,4 +19,17 @@
 /* returns 1 on success, 0 on allocation failure */
 int imgscale_plane(const uint8_t *src, int sstride, int sw, int sh,
                    uint8_t *dst, int dstride, int dw, int dh, int mode);
+#include "mebump.h"
+/* Allocation-free variant: workspace comes from `bp` (NULL = malloc). */
+int imgscale_plane_b(const uint8_t *src, int sstride, int sw, int sh,
+                     uint8_t *dst, int dstride, int dw, int dh, int mode, Bump *bp);
+/* Like imgscale_plane_b, but the plane covers exactly ex x ey source pixels
+ * (<= sw x sh): used for reduced-size JPEG planes and odd-sized 4:2:0 chroma,
+ * where the stored plane is rounded up. */
+int imgscale_plane_e(const uint8_t *src, int sstride, int sw, int sh,
+                     uint8_t *dst, int dstride, int dw, int dh, int mode,
+                     float ex, float ey, Bump *bp);
+/* Build shared lookup data on the main CPU before any Media Engine job. */
+void imgscale_prepare(void);
+size_t imgscale_arena_bytes(int sw, int sh, int dw, int dh);
 #endif

@@ -7,6 +7,7 @@
  */
 #include "vp8fast.h"
 #include "vp8_tables.h"
+#include "mebump.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -24,6 +25,7 @@ static void set_err(const char *msg) {
     g_err[n] = 0;
 }
 const char *vp8f_error(void) { return g_err[0] ? g_err : "none"; }
+#define SETERR(d, msg) ((d)->err = (msg))
 
 /* ------------------------------------------------------------------ tables */
 
@@ -54,6 +56,19 @@ static void init_tables(void) {
     }
     g_tables_ready = 1;
 }
+
+/* Renormalisation shift for a true range in 1..255 (a table instead of clz:
+ * keeps the code free of instructions the Media Engine may not implement). */
+static const uint8_t kNorm[256] = {
+  0,7,6,6,5,5,5,5,4,4,4,4,4,4,4,4,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,
+  2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,
+  1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+  1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+};
 
 /* ------------------------------------------------------------- bit reader */
 
@@ -114,7 +129,7 @@ static inline int br_bit(Br *br, int prob) {
         range = split + 1;
     }
     {
-        int shift = __builtin_clz(range) - 24;
+        int shift = kNorm[range];
         range <<= shift;
         br->bits -= shift;
     }
@@ -172,6 +187,8 @@ typedef struct {
     int16_t *coeffs;       /* 384 per macroblock                    */
     uint8_t *work;         /* BPS-strided prediction work area      */
     void *scratch;
+    Bump *bump;
+    const char *err;
 } Dec;
 
 static const uint8_t kZigzag[16] = {0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15};
@@ -196,19 +213,19 @@ static int parse_headers(Dec *d, const uint8_t *buf, size_t size) {
     int i, t, b, c, p;
     int base_q0, dqy1_dc, dqy2_dc, dqy2_ac, dquv_dc, dquv_ac;
 
-    if (size < 10) { set_err("VP8 header truncated"); return 0; }
+    if (size < 10) { SETERR(d, "VP8 header truncated"); return 0; }
     bits = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) | ((uint32_t)buf[2] << 16);
-    if (bits & 1) { set_err("VP8 inter frame not supported"); return 0; }
-    if (((bits >> 1) & 7) > 3) { set_err("VP8 bad profile"); return 0; }
-    if (!((bits >> 4) & 1)) { set_err("VP8 frame not displayable"); return 0; }
+    if (bits & 1) { SETERR(d, "VP8 inter frame not supported"); return 0; }
+    if (((bits >> 1) & 7) > 3) { SETERR(d, "VP8 bad profile"); return 0; }
+    if (!((bits >> 4) & 1)) { SETERR(d, "VP8 frame not displayable"); return 0; }
     part_len = bits >> 5;
     buf += 3; size -= 3;
-    if (buf[0] != 0x9d || buf[1] != 0x01 || buf[2] != 0x2a) { set_err("VP8 bad start code"); return 0; }
+    if (buf[0] != 0x9d || buf[1] != 0x01 || buf[2] != 0x2a) { SETERR(d, "VP8 bad start code"); return 0; }
     d->width = (buf[3] | (buf[4] << 8)) & 0x3fff;
     d->height = (buf[5] | (buf[6] << 8)) & 0x3fff;
     buf += 7; size -= 7;
-    if (d->width <= 0 || d->height <= 0) { set_err("VP8 zero dimension"); return 0; }
-    if (part_len > size) { set_err("VP8 bad partition length"); return 0; }
+    if (d->width <= 0 || d->height <= 0) { SETERR(d, "VP8 zero dimension"); return 0; }
+    if (part_len > size) { SETERR(d, "VP8 bad partition length"); return 0; }
     first = buf;
     br_init(br, first, part_len);
     d->mb_w = (d->width + 15) >> 4;
@@ -246,7 +263,7 @@ static int parse_headers(Dec *d, const uint8_t *buf, size_t size) {
         for (i = 0; i < 4; ++i) if (br_flag(br)) d->mode_lf_delta[i] = br_signed_value(br, 6);
     }
     d->filter_type = (d->level == 0) ? 0 : d->simple ? 1 : 2;
-    if (br->eof) { set_err("VP8 header truncated"); return 0; }
+    if (br->eof) { SETERR(d, "VP8 header truncated"); return 0; }
 
     /* token partitions */
     {
@@ -257,7 +274,7 @@ static int parse_headers(Dec *d, const uint8_t *buf, size_t size) {
         const uint8_t *pstart;
         d->num_parts = 1 << br_value(br, 2);
         last = d->num_parts - 1;
-        if (size_left < (size_t)(3 * last)) { set_err("VP8 partitions truncated"); return 0; }
+        if (size_left < (size_t)(3 * last)) { SETERR(d, "VP8 partitions truncated"); return 0; }
         pstart = sz + 3 * last;
         size_left -= (size_t)(3 * last);
         for (i = 0; i < last; ++i) {
@@ -267,7 +284,7 @@ static int parse_headers(Dec *d, const uint8_t *buf, size_t size) {
             pstart += psize; size_left -= psize; sz += 3;
         }
         br_init(&d->parts[last], pstart, size_left);
-        if (pstart >= buf_end) { set_err("VP8 token partition missing"); return 0; }
+        if (pstart >= buf_end) { SETERR(d, "VP8 token partition missing"); return 0; }
     }
 
     /* quantisers */
@@ -311,7 +328,7 @@ static int parse_headers(Dec *d, const uint8_t *buf, size_t size) {
         for (b = 0; b < 17; ++b) d->bands[t][b] = &d->probas[t][kBands[b]];
     d->use_skip_proba = br_flag(br);
     d->skip_p = d->use_skip_proba ? (int)br_value(br, 8) : 0;
-    if (br->eof) { set_err("VP8 header truncated"); return 0; }
+    if (br->eof) { SETERR(d, "VP8 header truncated"); return 0; }
 
     /* loop filter strengths per segment / mode */
     if (d->filter_type > 0) {
@@ -989,17 +1006,24 @@ static void reconstruct_mb(Dec *d, Vp8Frame *f, int mbx, int mby, const MbInfo *
     }
 }
 
-int vp8f_decode(const uint8_t *vp8, size_t size, int skip_loop_filter, Vp8Frame *out) {
+int vp8f_decode_arena(const uint8_t *vp8, size_t size, int skip_loop_filter, Vp8Frame *out,
+                      void *arena, size_t arena_size, const char **err_out) {
     Dec *d;
+    Bump bump_store, *bump = NULL;
     int mbx, mby, ok = 0;
     size_t y_bytes, uv_bytes, scratch_bytes;
     uint8_t *p;
 
-    g_err[0] = 0;
+    static const char *const alloc_err = "VP8 decoder state allocation failed";
     memset(out, 0, sizeof(*out));
+    /* init_tables() writes globals; callers that run this on the Media Engine
+     * must have called vp8f_prepare() on the main CPU first. */
     init_tables();
-    d = (Dec *)calloc(1, sizeof(Dec));
-    if (!d) { set_err("VP8 decoder state allocation failed"); return 0; }
+    if (arena) { bump_init(&bump_store, arena, arena_size); bump = &bump_store; }
+    d = (Dec *)bump_alloc(bump, sizeof(Dec));
+    if (!d) { if (err_out) *err_out = alloc_err; return 0; }
+    memset(d, 0, sizeof(Dec));
+    d->bump = bump;
     if (!parse_headers(d, vp8, size)) goto done;
     if (skip_loop_filter) d->filter_type = 0;
 
@@ -1011,9 +1035,9 @@ int vp8f_decode(const uint8_t *vp8, size_t size, int skip_loop_filter, Vp8Frame 
     out->uv_stride = d->mb_w * 8;
     y_bytes = (size_t)out->y_stride * (size_t)d->mb_h * 16;
     uv_bytes = (size_t)out->uv_stride * (size_t)d->mb_h * 8;
-    out->mem = malloc(y_bytes + 2 * uv_bytes + 16);
+    out->mem = bump_alloc(bump, y_bytes + 2 * uv_bytes + 16);
     if (!out->mem) {
-        set_err("VP8 frame allocation failed");
+        SETERR(d, "VP8 frame allocation failed");
         goto done;
     }
     p = (uint8_t *)(((uintptr_t)out->mem + 15) & ~(uintptr_t)15);
@@ -1023,9 +1047,10 @@ int vp8f_decode(const uint8_t *vp8, size_t size, int skip_loop_filter, Vp8Frame 
 
     scratch_bytes = (size_t)d->mb_w * (4 + 1 + 1 + 16 + 8 + 8) + sizeof(FInfo) * (size_t)d->mb_w +
                     384 * sizeof(int16_t) + WORK_SIZE + 64;
-    d->scratch = calloc(1, scratch_bytes);
+    d->scratch = bump_alloc(bump, scratch_bytes);
+    if (d->scratch) memset(d->scratch, 0, scratch_bytes);
     if (!d->scratch) {
-        set_err("VP8 scratch allocation failed");
+        SETERR(d, "VP8 scratch allocation failed");
         goto done;
     }
     p = (uint8_t *)(((uintptr_t)d->scratch + 15) & ~(uintptr_t)15);
@@ -1063,11 +1088,11 @@ int vp8f_decode(const uint8_t *vp8, size_t size, int skip_loop_filter, Vp8Frame 
             uint8_t nzc[24];
             int skip;
             parse_intra_mode(d, mbx, &mb);
-            if (d->br.eof) { set_err("VP8 first partition truncated"); goto done; }
+            if (d->br.eof) { SETERR(d, "VP8 first partition truncated"); goto done; }
             skip = d->use_skip_proba ? mb.skip : 0;
             if (!skip) {
                 skip = parse_residuals(d, token_br, mbx, mb.is_i4x4, mb.segment, nzc);
-                if (token_br->eof) { set_err("VP8 token partition truncated"); goto done; }
+                if (token_br->eof) { SETERR(d, "VP8 token partition truncated"); goto done; }
             } else {
                 d->nz_t[mbx] = 0;
                 d->nz_l = 0;
@@ -1087,11 +1112,35 @@ int vp8f_decode(const uint8_t *vp8, size_t size, int skip_loop_filter, Vp8Frame 
     ok = 1;
 
 done:
-    if (d) free(d->scratch);
-    free(d);
-    if (!ok) vp8f_free(out);
+    if (err_out) *err_out = d->err;
+    if (!bump) {
+        free(d->scratch);
+        free(d);
+        if (!ok) vp8f_free(out);
+    } else if (!ok) {
+        memset(out, 0, sizeof(*out));
+    }
     return ok;
 }
+
+int vp8f_decode(const uint8_t *vp8, size_t size, int skip_loop_filter, Vp8Frame *out) {
+    const char *err = NULL;
+    int ok;
+    g_err[0] = 0;
+    ok = vp8f_decode_arena(vp8, size, skip_loop_filter, out, NULL, 0, &err);
+    if (!ok) set_err(err ? err : "VP8 decode failed");
+    return ok;
+}
+
+/* Upper bound of arena bytes vp8f_decode_arena() needs for a w x h image. */
+size_t vp8f_arena_bytes(int w, int h) {
+    size_t mbw = (size_t)((w + 15) >> 4), mbh = (size_t)((h + 15) >> 4);
+    return sizeof(Dec) + 64 + mbw * mbh * 384 + 16 +
+           mbw * (4 + 1 + 1 + 16 + 8 + 8) + sizeof(FInfo) * mbw + 384 * sizeof(int16_t) + WORK_SIZE + 256;
+}
+
+void vp8f_prepare(void) { init_tables(); }
+
 
 void vp8f_free(Vp8Frame *f) {
     if (!f) return;

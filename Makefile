@@ -10,7 +10,7 @@ MAKEFLAGS += -j$(NPROC)
 # runtime in src/paths.c), so only the final link differs. The PSPLink output
 # has its own name so switching modes can never leave a stale ELF behind.
 TARGET = nhpsp
-OBJS = src/main.o src/http.o src/nh.o src/json.o src/ui.o src/font.o src/naga10_data.o src/naga10_map.o src/reader.o src/image.o src/ca_bundle.o src/ca_core.o src/route.o src/webp_impl.o src/vp8fast.o src/imgscale.o src/paths.o src/net.o src/timefix.o src/favorites.o src/settings.o src/diag.o src/memprof.o src/search_history.o
+OBJS = src/main.o src/http.o src/nh.o src/json.o src/ui.o src/font.o src/naga10_data.o src/naga10_map.o src/reader.o src/image.o src/ca_bundle.o src/ca_core.o src/route.o src/webp_impl.o src/vp8fast.o src/imgscale.o src/jpegfast.o src/mecodec.o src/me_host.o src/paths.o src/net.o src/timefix.o src/favorites.o src/settings.o src/diag.o src/memprof.o src/search_history.o
 
 INCDIR = src
 CFLAGS = -O2 -G0 -Wall -Wextra -std=c99 -fno-strict-aliasing -fno-builtin-malloc -fno-builtin-realloc -fno-builtin-free -MMD -MP
@@ -26,7 +26,7 @@ PSP_EBOOT_ICON = NULL
 PSP_EBOOT_PIC1 = NULL
 PSP_EBOOT_SND0 = NULL
 endif
-EXTRA_CLEAN = nhpsp-psplink.elf nhpsp-psplink.prx $(OBJS:.o=.d)
+EXTRA_CLEAN = $(ME_PREFIX) $(ME_DIR)/build-psp nhpsp-psplink.elf nhpsp-psplink.prx $(OBJS:.o=.d)
 
 # libc time() is broken here (see src/timefix.c); route every caller to the RTC.
 LDFLAGS += -Wl,-Map=nhpsp.map -Wl,--wrap=time -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free
@@ -35,9 +35,29 @@ LDFLAGS += -Wl,-Map=nhpsp.map -Wl,--wrap=time -Wl,--wrap=malloc -Wl,--wrap=callo
 # Can be overridden explicitly with `make PSP_LARGE_MEMORY=0`.
 PSP_LARGE_MEMORY ?= 1
 
+# Media Engine decode offload (custom firmware only; the app falls back to the
+# CPU at runtime when the ME cannot be used). `make ME_DECODE=0` builds without it.
+ME_DECODE ?= 1
+ME_DIR = third_party/psp-media-engine-custom-core
+ME_PREFIX = third_party/me-core-install
+ifeq ($(ME_DECODE),1)
+CFLAGS += -DNH_USE_ME=1 -I$(ME_PREFIX)/include
+LDFLAGS += -L$(ME_PREFIX)/lib
+LIBS := -lme-core -lme-core-lib $(LIBS)
+endif
+
 PSPSDK = $(shell psp-config --pspsdk-path)
 
 include $(PSPSDK)/lib/build.mak
+
+ifeq ($(ME_DECODE),1)
+$(ME_PREFIX)/lib/libme-core.a:
+	sh tools/build-me-core.sh $(ME_DIR) $(ME_PREFIX)
+src/me_host.o: $(ME_PREFIX)/lib/libme-core.a
+# the ME headers use the plain `asm` keyword
+src/me_host.o: CFLAGS += -std=gnu99
+nhpsp.elf nhpsp-psplink.elf: $(ME_PREFIX)/lib/libme-core.a
+endif
 
 # tiny_webp.h is not stored in the repo. CI copies it in before building; for
 # local builds it is fetched on first use.

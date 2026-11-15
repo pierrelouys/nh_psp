@@ -364,6 +364,10 @@ int main(int argc, char **argv) {
     memprof_mark("paths-initialized");
     nh_diag_begin();
     memprof_mark("diagnostics-started");
+    /* The ME is reset and taken over here, before the GU, Wi-Fi and the worker
+     * threads exist (that is where every sample of the library initialises it). */
+    me_start();
+    memprof_mark("me-started");
     setup_callbacks();
     memprof_mark("exit-callback-thread");
     sceCtrlSetSamplingCycle(0);

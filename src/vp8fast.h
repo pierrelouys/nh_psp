@@ -53,6 +53,16 @@ int vp8f_webp_info(const uint8_t *data, size_t size, Vp8WebpInfo *info);
 int vp8f_decode(const uint8_t *vp8, size_t size, int skip_loop_filter,
                 Vp8Frame *out);
 
+/* Same decoder with every allocation taken from `arena` (no malloc, no writes
+ * to global state): safe to run on the Media Engine. Needs
+ * vp8f_arena_bytes(w, h) bytes; the frame planes live inside the arena and
+ * must not be freed. On failure *err_out points at a string literal. */
+int vp8f_decode_arena(const uint8_t *vp8, size_t size, int skip_loop_filter, Vp8Frame *out,
+                      void *arena, size_t arena_size, const char **err_out);
+size_t vp8f_arena_bytes(int w, int h);
+/* Initialise the shared lookup tables (main CPU, before any ME job). */
+void vp8f_prepare(void);
+
 void vp8f_free(Vp8Frame *frame);
 const char *vp8f_error(void);
 

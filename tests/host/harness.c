@@ -1,13 +1,13 @@
-#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
+#include <unistd.h>
 #include "app.h"
 #include <time.h>
 #include <jpeglib.h>
-int image_load_memory(const unsigned char*,size_t,uint32_t**,int*,int*,int,int);
-const char *image_last_error(void);
 void ui_loading_note(const char*t){(void)t;} void http_set_activity(const char*t){(void)t;}
 unsigned int nh_ms(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (unsigned)(t.tv_sec*1000+t.tv_nsec/1000000);}
 void nh_diag(const char*f,...){ if(getenv("DIAG")){va_list a;va_start(a,f);vfprintf(stderr,f,a);fputc('\n',stderr);va_end(a);} }
 void nh_diag_mem(const char*t){(void)t;} void ui_bitmap_scale_cache_invalidate(void){} void memprof_mark(const char*t){(void)t;}
+int sceKernelDelayThread(unsigned us){usleep(us);return 0;}
 int scePowerGetCpuClockFrequency(void){return 333;} int scePowerGetBusClockFrequency(void){return 166;}
 int scePowerSetClockFrequency(int a,int b,int c){(void)a;(void)b;(void)c;return 0;} int scePowerSetCpuClockFrequency(int a){(void)a;return 0;} int scePowerSetBusClockFrequency(int a){(void)a;return 0;}
 int sceJpegInitMJpeg(void){return -1;} int sceJpegFinishMJpeg(void){return 0;} int sceJpegCreateMJpeg(int a,int b){(void)a;(void)b;return -1;} int sceJpegDeleteMJpeg(void){return 0;}
@@ -19,8 +19,10 @@ void twp_unpack_yuv(unsigned char*a,int b,int c,unsigned char**d,unsigned char**
 int main(int argc,char**argv){
   FILE*f=fopen(argv[1],"rb"); fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET);
   unsigned char*d=malloc(n); if(fread(d,1,n,f)!=(size_t)n)return 2; fclose(f);
-  int mw=atoi(argv[2]),mh=atoi(argv[3]),w=0,h=0; uint32_t*px=0; int reps=argc>5?atoi(argv[5]):1; unsigned t0=nh_ms();
-  int ok=0; for(int i=0;i<reps;i++){ if(px)free(px); ok=image_load_memory(d,n,&px,&w,&h,mw,mh);} unsigned t1=nh_ms();
+  me_start(); int mw=atoi(argv[2]),mh=atoi(argv[3]),w=0,h=0; uint32_t*px=0; int reps=argc>5?atoi(argv[5]):1; unsigned t0=nh_ms();
+  int ok=0; for(int i=0;i<reps;i++){ if(px)free(px);
+    if(getenv("ASYNC")){ ImageAsync*a=image_async_begin(d,n,mw,mh); if(!a){printf("ASYNC-REFUSED\n"); ok=image_load_memory(d,n,&px,&w,&h,mw,mh);} else { int r; while((r=image_async_poll(a,&px,&w,&h))==0) usleep(500); ok=r>0; if(!ok){printf("ASYNC-FAILED %s\n",image_last_error()); ok=image_load_memory(d,n,&px,&w,&h,mw,mh);} } }
+    else ok=image_load_memory(d,n,&px,&w,&h,mw,mh);} unsigned t1=nh_ms();
   if(!ok){printf("FAIL %s\n",image_last_error());return 1;}
   FILE*o=fopen(argv[4],"wb"); fwrite(px,4,(size_t)w*h,o); fclose(o);
   printf("%d %d %.2f\n",w,h,(double)(t1-t0)/reps); return 0;}

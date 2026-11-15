@@ -30,6 +30,10 @@ The reader initially displays the page thumbnail, automatically scaled to fit th
 
 Lossy WebP is decoded by `src/vp8fast.c` (PSP-tuned, bit-exact with libwebp) straight to YUV and resized as planes; tiny-webp is the fallback. See `docs/WEBP-SPEED.md`.
 
+## Media Engine decoding
+
+Optional (custom firmware): WebP and JPEG can be decoded on the Media Engine while the CPU decodes another image. See `docs/ME-DECODE.md`.
+
 ## Build
 
 `make` builds `EBOOT.PBP` (needs PSPDEV). The GitHub Actions workflow does the same and packages the Memory Stick layout.

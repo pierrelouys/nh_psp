@@ -1,0 +1,134 @@
+#include "mecodec.h"
+#include "vp8fast.h"
+#include "jpegfast.h"
+#include "imgscale.h"
+#include "mebump.h"
+#include <string.h>
+
+void mecodec_prepare(void) {
+    vp8f_prepare();
+    imgscale_prepare();
+}
+
+int mecodec_probe(const uint8_t *data, size_t len, MeProbe *p) {
+    Vp8WebpInfo wi;
+    JpegInfo ji;
+    memset(p, 0, sizeof(*p));
+    if (vp8f_webp_info(data, len, &wi)) {
+        if (wi.has_alpha || wi.animated || wi.lossless || !wi.vp8 || wi.width <= 0 || wi.height <= 0) return 0;
+        p->kind = MECODEC_WEBP; p->w = wi.width; p->h = wi.height;
+        return 1;
+    }
+    if (jpegf_info(data, len, &ji)) {
+        p->kind = MECODEC_JPEG; p->w = ji.width; p->h = ji.height;
+        return 1;
+    }
+    return 0;
+}
+
+size_t mecodec_arena_bytes(const MeProbe *p, int tw, int th, int opt) {
+    size_t scale3, base;
+    int sw, sh;
+    if (p->kind == MECODEC_WEBP) {
+        base = vp8f_arena_bytes(p->w, p->h);
+        sw = p->w; sh = p->h;
+    } else {
+        JpegInfo ji; ji.width = p->w; ji.height = p->h; ji.ncomp = 3;
+        base = jpegf_arena_bytes(&ji, opt);
+        sw = (p->w + opt - 1) / opt; sh = (p->h + opt - 1) / opt;
+    }
+    scale3 = 3U * imgscale_arena_bytes(sw, sh, tw, th);
+    if (p->kind == MECODEC_WEBP && tw == p->w && th == p->h) return base + 4096U;   /* native: no resize planes */
+    return base + 3U * (size_t)tw * (size_t)th + scale3 + 4096U;
+}
+
+#define SET_ERR(d, msg) do { (d)->err = (uintptr_t)(msg); (d)->ok = 0; } while (0)
+
+static void run_webp(MeJobDesc *d) {
+    Vp8Frame f;
+    Vp8WebpInfo wi;
+    const char *err = NULL;
+    Bump bump;
+    int tw = (int)d->tw, th = (int)d->th;
+    uint32_t *out = (uint32_t *)d->out;
+    bump_init(&bump, (void *)d->arena, d->arena_size);
+    if (!vp8f_webp_info((const uint8_t *)d->in, d->in_len, &wi) || !wi.vp8) {
+        SET_ERR(d, "mecodec: not a lossy WebP");
+        return;
+    }
+    if (!vp8f_decode_arena(wi.vp8, wi.vp8_size, (int)d->opt, &f,
+                           bump.p, bump.left, &err)) {
+        SET_ERR(d, err ? err : "VP8 decode failed");
+        return;
+    }
+    /* the decoder consumed its share from the front of the arena; take the rest */
+    {
+        size_t used = vp8f_arena_bytes((int)d->w, (int)d->h);
+        if (used > bump.left) { SET_ERR(d, "mecodec: arena too small"); return; }
+        bump.p += used; bump.left -= used;
+    }
+    if (tw == f.width && th == f.height) {
+        vp8f_to_native(&f, 0, f.height, out, tw);
+    } else {
+        int cw = (f.width + 1) / 2, ch = (f.height + 1) / 2, y;
+        size_t plane = (size_t)tw * (size_t)th;
+        uint8_t *planes = (uint8_t *)bump_alloc(&bump, plane * 3U);
+        if (!planes ||
+            !imgscale_plane_b(f.y, f.y_stride, f.width, f.height, planes, tw, tw, th, IMGSCALE_AUTO, &bump) ||
+            !imgscale_plane_e(f.u, f.uv_stride, cw, ch, planes + plane, tw, tw, th, IMGSCALE_AUTO,
+                              (float)f.width * 0.5f, (float)f.height * 0.5f, &bump) ||
+            !imgscale_plane_e(f.v, f.uv_stride, cw, ch, planes + 2 * plane, tw, tw, th, IMGSCALE_AUTO,
+                              (float)f.width * 0.5f, (float)f.height * 0.5f, &bump)) {
+            SET_ERR(d, "mecodec: scale workspace too small");
+            return;
+        }
+        for (y = 0; y < th; ++y)
+            vp8f_yuv444_row_to_native(planes + (size_t)y * tw, planes + plane + (size_t)y * tw,
+                                      planes + 2 * plane + (size_t)y * tw, out + (size_t)y * tw, tw);
+    }
+    d->ok = 1;
+}
+
+static void run_jpeg(MeJobDesc *d) {
+    JpegPlanes jp;
+    const char *err = NULL;
+    Bump bump;
+    int tw = (int)d->tw, th = (int)d->th, i, y;
+    uint32_t *out = (uint32_t *)d->out;
+    JpegInfo ji;
+    size_t used;
+    ji.width = (int)d->w; ji.height = (int)d->h; ji.ncomp = 3;
+    used = jpegf_arena_bytes(&ji, (int)d->opt);
+    if (used > d->arena_size) { SET_ERR(d, "mecodec: arena too small"); return; }
+    if (!jpegf_decode((const uint8_t *)d->in, d->in_len, (int)d->opt, &jp,
+                      (void *)d->arena, used, &err)) {
+        SET_ERR(d, err ? err : "JPEG decode failed");
+        return;
+    }
+    bump_init(&bump, (void *)(d->arena + used), d->arena_size - used);
+    {
+        size_t plane = (size_t)tw * (size_t)th;
+        uint8_t *planes = (uint8_t *)bump_alloc(&bump, plane * (size_t)jp.ncomp);
+        if (!planes) { SET_ERR(d, "mecodec: scale workspace too small"); return; }
+        for (i = 0; i < jp.ncomp; ++i)
+            if (!imgscale_plane_e(jp.plane[i], jp.stride[i], jp.cw[i], jp.ch[i], planes + (size_t)i * plane,
+                                  tw, tw, th, IMGSCALE_AUTO, jp.ex[i], jp.ey[i], &bump)) {
+                SET_ERR(d, "mecodec: scale workspace too small");
+                return;
+            }
+        for (y = 0; y < th; ++y)
+            jpegf_yuv444_row_to_native(planes + (size_t)y * tw,
+                                       jp.ncomp == 3 ? planes + plane + (size_t)y * tw : NULL,
+                                       jp.ncomp == 3 ? planes + 2 * plane + (size_t)y * tw : NULL,
+                                       out + (size_t)y * tw, tw);
+    }
+    d->ok = 1;
+}
+
+void mecodec_run(MeJobDesc *d) {
+    d->ok = 0;
+    d->err = 0;
+    if (d->kind == MECODEC_WEBP) run_webp(d);
+    else if (d->kind == MECODEC_JPEG) run_jpeg(d);
+    else SET_ERR(d, "mecodec: unknown kind");
+}

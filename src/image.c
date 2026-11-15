@@ -12,6 +12,9 @@
 #include "../third_party/tiny_webp.h"
 #include "vp8fast.h"
 #include "imgscale.h"
+#include "jpegfast.h"
+#include "mecodec.h"
+#include "me_host.h"
 
 typedef struct { const unsigned char *p; size_t len, pos; } PngMem;
 
@@ -1149,8 +1152,10 @@ static int load_webp_fast(const unsigned char *data, size_t len,
         uint8_t *planes = (uint8_t *)malloc(plane * 3U);
         int ok = planes != NULL;
         if (ok) ok = imgscale_plane(f.y, f.y_stride, f.width, f.height, planes, tw, tw, th, IMGSCALE_AUTO) &&
-                     imgscale_plane(f.u, f.uv_stride, cw, ch, planes + plane, tw, tw, th, IMGSCALE_AUTO) &&
-                     imgscale_plane(f.v, f.uv_stride, cw, ch, planes + 2 * plane, tw, tw, th, IMGSCALE_AUTO);
+                     imgscale_plane_e(f.u, f.uv_stride, cw, ch, planes + plane, tw, tw, th, IMGSCALE_AUTO,
+                                      (float)f.width * 0.5f, (float)f.height * 0.5f, NULL) &&
+                     imgscale_plane_e(f.v, f.uv_stride, cw, ch, planes + 2 * plane, tw, tw, th, IMGSCALE_AUTO,
+                                      (float)f.width * 0.5f, (float)f.height * 0.5f, NULL);
         vp8f_free(&f);
         if (!ok) {
             free(planes);
@@ -1343,6 +1348,135 @@ static int read_file(const char *path, unsigned char **data, size_t *len) {
     return 1;
 }
 
+/* ------------------------------------------------------------------------
+ * Media Engine offload (src/me_host.c, src/mecodec.c)
+ *
+ * Eligible images (lossy WebP without alpha, baseline JPEG) can be decoded,
+ * resized and colour-converted completely on the ME. image_async_begin() lets
+ * a caller keep the CPU busy with another image meanwhile; plain
+ * image_load_memory() also uses the ME (and waits politely) when measurements
+ * say it is not slower than the CPU. Any ME failure is reported and the CPU
+ * decoder runs instead - never a silent drop.
+ * ---------------------------------------------------------------------- */
+struct ImageAsync {
+    MeTicket *ticket;
+    int tw, th;
+    double mpx;
+};
+
+
+static int image_me_plan(const unsigned char *data, size_t len, int max_w, int max_h,
+                         MeProbe *probe, int *tw, int *th, int *opt) {
+    if (!mecodec_probe(data, len, probe)) return 0;
+    if ((unsigned long long)probe->w * (unsigned long long)probe->h > IMAGE_MAX_PIXELS) return 0;
+    image_target_size(probe->w, probe->h, max_w, max_h, tw, th);
+    if (probe->kind == MECODEC_WEBP) {
+        int thumbnail = (max_w > 0 && max_h > 0 && max_w <= 96 && max_h <= 96);
+        *opt = thumbnail || (probe->w >= 3 * *tw && probe->h >= 3 * *th);
+    } else {
+        *opt = (*tw < probe->w || *th < probe->h) ? jpegf_pick_denom(probe->w, probe->h, *tw, *th) : 1;
+    }
+    return 1;
+}
+
+ImageAsync *image_async_begin(const unsigned char *data, size_t len, int max_w, int max_h) {
+    MeProbe probe;
+    int tw, th, opt;
+    ImageAsync *a;
+    MeTicket *t;
+    if (!data || !len) return NULL;
+    if (!me_active() || me_busy()) return NULL;
+    if (!image_me_plan(data, len, max_w, max_h, &probe, &tw, &th, &opt)) return NULL;
+    t = me_job_begin(&probe, data, len, tw, th, opt);
+    if (!t) return NULL;
+    a = (ImageAsync *)malloc(sizeof(*a));
+    if (!a) {
+        /* cannot track the job: wait it out so its buffers are released */
+        uint32_t *px = NULL;
+        const char *e = NULL;
+        while (me_job_poll(t, &px, &e) == 0) sceKernelDelayThread(1000);
+        free(px);
+        return NULL;
+    }
+    a->ticket = t;
+    a->tw = tw;
+    a->th = th;
+    a->mpx = (double)probe.w * (double)probe.h / 1e6;
+    nh_diag("ME job started kind=%s src=%dx%d out=%dx%d opt=%d",
+            probe.kind == MECODEC_WEBP ? "webp" : "jpeg", probe.w, probe.h, tw, th, opt);
+    return a;
+}
+
+int image_async_poll(ImageAsync *a, uint32_t **pixels, int *w, int *h) {
+    const char *err = NULL;
+    uint32_t *px = NULL;
+    int r;
+    if (!a) return -1;
+    r = me_job_poll(a->ticket, &px, &err);
+    if (r == 0) return 0;
+    if (r < 0) {
+        image_set_error("Media Engine decode failed: %s", err ? err : "unknown");
+        nh_diag("ME job FAILED after %ums: %s", me_last_job_ms(), image_last_error());
+        free(a);
+        return -1;
+    }
+    nh_diag("ME job ok in %ums (%.1f ms/Mpx)", me_last_job_ms(),
+            (double)me_last_job_ms() / (a->mpx > 0.0 ? a->mpx : 1.0));
+    if (pixels) *pixels = px; else free(px);
+    if (w) *w = a->tw;
+    if (h) *h = a->th;
+    g_image_error[0] = 0;
+    free(a);
+    return 1;
+}
+
+/* Synchronous use of the ME from image_load_memory(). Returns 1 = decoded,
+ * 0 = not eligible / ME busy (the CPU decodes), -1 = the ME job failed (the
+ * decode fails; the error is in image_last_error()). */
+static int image_try_me_sync(const unsigned char *data, size_t len, uint32_t **pixels, int *w, int *h,
+                             int max_w, int max_h) {
+    ImageAsync *a;
+    int r;
+    if (!me_active() || me_busy()) return 0;
+    a = image_async_begin(data, len, max_w, max_h);
+    if (!a) return 0;
+    image_report_activity("Decoding on Media Engine");
+    while ((r = image_async_poll(a, pixels, w, h)) == 0) sceKernelDelayThread(1000);
+    return r > 0 ? 1 : -1;
+}
+
+/* One-line description of a JPEG's structure, logged when the firmware
+ * (sceJpeg) decoder rejects a file so the cause can be identified from logs. */
+static void image_jpeg_diag(const unsigned char *data, size_t len) {
+    size_t pos = 2;
+    int sof = -1, w = 0, h = 0, nc = 0, dri = 0, dqt = 0, dht = 0, app = 0;
+    unsigned int samp[3] = {0, 0, 0};
+    while (pos + 4 <= len) {
+        unsigned int marker;
+        size_t seg;
+        while (pos < len && data[pos] != 0xFF) ++pos;
+        while (pos < len && data[pos] == 0xFF) ++pos;
+        if (pos >= len) break;
+        marker = data[pos++];
+        if (marker == 0xD9 || marker == 0xDA) break;
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
+        if (pos + 2 > len) break;
+        seg = ((size_t)data[pos] << 8) | data[pos + 1];
+        if (seg < 2 || seg > len - pos) break;
+        if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC && seg >= 8) {
+            const unsigned char *p = data + pos + 2;
+            sof = (int)marker; h = (p[1] << 8) | p[2]; w = (p[3] << 8) | p[4]; nc = p[5];
+            for (int i = 0; i < nc && i < 3 && seg >= (size_t)(8 + 3 * (i + 1)); ++i) samp[i] = p[7 + 3 * i];
+        } else if (marker == 0xDD && seg >= 4) dri = (data[pos + 2] << 8) | data[pos + 3];
+        else if (marker == 0xDB) ++dqt;
+        else if (marker == 0xC4) ++dht;
+        else if (marker >= 0xE0 && marker <= 0xEF) ++app;
+        pos += seg;
+    }
+    nh_diag("JPEG structure: bytes=%lu SOF=0x%02X %dx%d comps=%d sampling=%02X/%02X/%02X restart=%d DQT=%d DHT=%d APPn=%d",
+            (unsigned long)len, sof < 0 ? 0 : sof, w, h, nc, samp[0], samp[1], samp[2], dri, dqt, dht, app);
+}
+
 static int image_load_memory_impl(const unsigned char *data, size_t len,
                                   uint32_t **pixels, int *w, int *h,
                                   int max_w, int max_h) {
@@ -1354,11 +1488,22 @@ static int image_load_memory_impl(const unsigned char *data, size_t len,
         image_set_error("no input bytes");
         return 0;
     }
+    {
+        int me = image_try_me_sync(data, len, pixels, w, h, max_w, max_h);
+        if (me != 0) return me > 0;
+    }
     if (len >= 2 && data[0] == 0xFF && data[1] == 0xD8) {
-        if (max_w > 0 && max_h > 0 && max_w <= 128 && max_h <= 128) {
+        /* The firmware's sceJpeg shares the Media Engine with the custom core
+         * and stops working once the core has taken it over. */
+        if (!me_active() && max_w > 0 && max_h > 0 && max_w <= 128 && max_h <= 128) {
             int me_result = load_psp_jpeg_420_thumb(data, len, pixels, w, h, max_w, max_h);
             if (me_result > 0) return 1;
-            if (me_result < 0) return 0;
+            if (me_result < 0) {
+                /* Seen in the field: 0x80650020 on ordinary thumbnails. Describe the file. */
+                nh_diag("sceJpeg failed: %s", image_last_error());
+                image_jpeg_diag(data, len);
+                return 0;
+            }
         }
         image_report_activity("Decoding JPEG (CPU)");
         image_set_error("JPEG decoder failed");

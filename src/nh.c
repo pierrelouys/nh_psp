@@ -99,6 +99,33 @@ typedef struct {
     char error[192];
 } ThumbDownloadJob;
 
+static void log_thumb_failure(const Gallery *g);
+
+/* Common tail of a thumbnail decode, whichever core did the work. */
+static void thumb_decode_finished(Gallery *g, ThumbDownloadJob *job, int ok, unsigned int decode_ms,
+                                  int *ready, int decoded, int downloaded, int count, const char *by){
+    char act[64];
+    nh_diag("THUMB gallery=%d download=%ums decode=%ums by=%s bytes=%lu %s",
+            g->id,job->download_ms,decode_ms,by,(unsigned long)job->len,ok?"ok":"DECODE FAILED");
+    if(!ok){
+        char detail[192];
+        snprintf(detail,sizeof(detail),"thumbnail decoder failed: %s",image_last_error());
+        append_context("thumbnail-decode",g->id,0,detail);
+    }
+    free(job->data);
+    job->data=NULL;
+    if(ok) ++*ready;
+    else{
+        log_thumb_failure(g);
+        g->thumb_pixels=NULL;
+        g->thumb_w=g->thumb_h=0;
+    }
+    snprintf(act,sizeof(act),"Fetched %d/%d  Decoded %d/%d  Ready %d/%d",
+             downloaded,count,decoded,count,*ready,count);
+    ui_loading_note(act);
+}
+
+
 static int thumb_download_worker(SceSize args, void *argp) {
     ThumbDownloadJob *job = NULL;
     unsigned int t0;
@@ -235,13 +262,34 @@ void nh_load_thumbs(Gallery *out,int count){
             /* Keep the lower clock during pure network wait. Raise to 333 MHz
              * immediately before the first decode, hold it across the rest of
              * this batch, and restore it once after the last decode. */
-            while(finished<active){
-                int newly_finished=0;
+            int me_pending=0;
+            ImageAsync *pend_ia[MAX_GALLERIES];
+            unsigned int pend_t0[MAX_GALLERIES];
+            memset(pend_ia,0,sizeof(pend_ia));
+            memset(pend_t0,0,sizeof(pend_t0));
+            while(finished<active || me_pending>0){
+                int newly_finished=0, progressed=0;
                 http_cancel_poll();     /* Triangle: workers see the flag and abort their transfers */
                 finished=0;
                 for(int i=0;i<count;i++)
                     if(started[i] && jobs[i].done) finished++;
                 downloaded=finished;
+                /* Collect Media Engine decodes that completed while the CPU did something else. */
+                for(int i=0;i<count;i++){
+                    ThumbDownloadJob *job=&jobs[i];
+                    uint32_t *px=NULL; int pw=0,ph=0,ok;
+                    int r;
+                    if(!pend_ia[i]) continue;
+                    r=image_async_poll(pend_ia[i],&px,&pw,&ph);
+                    if(r==0) continue;
+                    pend_ia[i]=NULL; --me_pending; progressed=1; ++decoded;
+                    if(r>0){
+                        out[i].thumb_pixels=px; out[i].thumb_w=pw; out[i].thumb_h=ph; ok=1;
+                    }else{
+                        ok=0;   /* image_last_error() carries the ME failure */
+                    }
+                    thumb_decode_finished(&out[i],job,ok,nh_ms()-pend_t0[i],&ready,decoded,downloaded,count,"ME");
+                }
                 for(int i=0;i<count;i++){
                     ThumbDownloadJob *job=&jobs[i];
                     if(!started[i] || !job->done) continue;
@@ -252,6 +300,7 @@ void nh_load_thumbs(Gallery *out,int count){
                         ++newly_finished;
                         if(job->ok && job->data && job->len){
                             char act[64];
+                            ImageAsync *ia=NULL;
                             snprintf(act,sizeof(act),"Decoding %d/%d",decoded+1,downloaded);
                             ui_loading_note(act);
                             http_set_activity(act);
@@ -259,52 +308,50 @@ void nh_load_thumbs(Gallery *out,int count){
                                 image_decode_batch_begin();
                                 decode_clock_started=1;
                             }
+                            dt=nh_ms();
+                            /* Free Media Engine? Give it this image and keep the CPU for the next one. */
+                            if(me_pending==0) ia=image_async_begin(job->data,job->len,96,96);
+                            if(ia){
+                                pend_ia[i]=ia; pend_t0[i]=dt; ++me_pending;
+                                nh_diag("THUMB PIPE gallery=%d decode on Media Engine (%d other downloads active)",
+                                        out[i].id, active - finished);
+                                continue;
+                            }
                             nh_diag("THUMB PIPE gallery=%d decode-start while %d other downloads active",
                                     out[i].id, active - finished);
-                            dt=nh_ms();
                             ok=image_load_memory(job->data,job->len,
                                                  &out[i].thumb_pixels,&out[i].thumb_w,
                                                  &out[i].thumb_h,96,96);
                             ++decoded;
-                            nh_diag("THUMB gallery=%d download=%ums decode=%ums bytes=%lu %s",
-                                    out[i].id,job->download_ms,nh_ms()-dt,
-                                    (unsigned long)job->len,ok?"ok":"DECODE FAILED");
-                            if(!ok){
-                                char detail[192];
-                                snprintf(detail,sizeof(detail),"thumbnail decoder failed: %s",image_last_error());
-                                append_context("thumbnail-decode",out[i].id,0,detail);
-                            }
+                            thumb_decode_finished(&out[i],job,ok,nh_ms()-dt,&ready,decoded,downloaded,count,"CPU");
                         }else{
                             nh_diag("THUMB gallery=%d download FAILED curl=%d http=%ld: %s",
                                     out[i].id,job->curl_code,job->status,
                                     job->error[0]?job->error:"unknown error");
                             ui_loading_note("Thumbnail download failed");
-                        }
-                        free(job->data);
-                        job->data=NULL;
-                        if(ok) ++ready;
-                        else{
+                            free(job->data);
+                            job->data=NULL;
                             log_thumb_failure(&out[i]);
                             out[i].thumb_pixels=NULL;
                             out[i].thumb_w=out[i].thumb_h=0;
-                        }
-                        {
-                            char act[64];
-                            snprintf(act,sizeof(act),"Fetched %d/%d  Decoded %d/%d  Ready %d/%d",
-                                     downloaded,count,decoded,count,ready,count);
-                            ui_loading_note(act);
+                            {
+                                char act[64];
+                                snprintf(act,sizeof(act),"Fetched %d/%d  Decoded %d/%d  Ready %d/%d",
+                                         downloaded,count,decoded,count,ready,count);
+                                ui_loading_note(act);
+                            }
                         }
                     }
                 }
-                if(newly_finished) last_waiting=finished;
-                if(finished<active && !newly_finished){
-                    if(finished!=last_waiting){
+                if(newly_finished||progressed) last_waiting=finished;
+                if(!newly_finished && !progressed){
+                    if(finished<active && finished!=last_waiting){
                         char act[48];
                         snprintf(act,sizeof(act),"Downloading %d/%d",finished,count);
                         ui_loading_note(act);
                         last_waiting=finished;
                     }
-                    sceKernelDelayThread(10000);
+                    sceKernelDelayThread(me_pending?2000:10000);
                 }
             }
         }

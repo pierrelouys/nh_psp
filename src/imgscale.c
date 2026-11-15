@@ -1,4 +1,5 @@
 #include "imgscale.h"
+#include "mebump.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,49 +8,72 @@
 
 typedef struct { int *start, *count; int16_t *w; size_t *off; } Axis;
 
-static void axis_free(Axis *a) { free(a->start); free(a->count); free(a->w); free(a->off); memset(a, 0, sizeof(*a)); }
+static void axis_free(Axis *a, Bump *b) { bump_free(b, a->start); bump_free(b, a->count); bump_free(b, a->w); bump_free(b, a->off); memset(a, 0, sizeof(*a)); }
 
-static double sinc(double x) {
-    if (x > -1e-9 && x < 1e-9) return 1.0;
-    x *= 3.14159265358979323846;
-    return sin(x) / x;
+/* The PSP FPU is single precision only: double maths (and double sin()) runs
+ * in software and cost ~2.8 s per preview in the logs. The kernel is therefore
+ * tabulated once with float sinf() and looked up per tap. */
+#define LUT_N 2048
+static float g_lut[LUT_N + 2];
+static int g_lut_ready;
+static void lut_init(void) {
+    int i;
+    if (g_lut_ready) return;
+    for (i = 0; i <= LUT_N + 1; ++i) {
+        float x = 3.0f * (float)i / (float)LUT_N, v;
+        if (i == 0) v = 1.0f;
+        else if (x >= 3.0f) v = 0.0f;
+        else {
+            float a = 3.14159265f * x, b = a / 3.0f;
+            v = (sinf(a) / a) * (sinf(b) / b);
+        }
+        g_lut[i] = v;
+    }
+    g_lut_ready = 1;
 }
-static double lanczos3(double x) {
-    x = fabs(x);
-    return x >= 3.0 ? 0.0 : sinc(x) * sinc(x / 3.0);
+static float lanczos3(float x) {
+    float f;
+    int i;
+    if (x < 0) x = -x;
+    if (x >= 3.0f) return 0.0f;
+    f = x * ((float)LUT_N / 3.0f);
+    i = (int)f;
+    f -= (float)i;
+    return g_lut[i] + (g_lut[i + 1] - g_lut[i]) * f;
 }
 
-static int axis_build(Axis *a, int src, int dst) {
-    double scale = (double)src / dst, fs = scale > 1.0 ? scale : 1.0, radius = 3.0 * fs;
+static int axis_build(Axis *a, int src, int dst, float extent, Bump *bp) {
+    float scale = extent / (float)dst, fs = scale > 1.0f ? scale : 1.0f, radius = 3.0f * fs;
     size_t total = 0, o = 0;
     int d, j;
     memset(a, 0, sizeof(*a));
-    a->start = malloc(sizeof(int) * dst);
-    a->count = malloc(sizeof(int) * dst);
-    a->off = malloc(sizeof(size_t) * dst);
+    lut_init();
+    a->start = bump_alloc(bp, sizeof(int) * dst);
+    a->count = bump_alloc(bp, sizeof(int) * dst);
+    a->off = bump_alloc(bp, sizeof(size_t) * dst);
     if (!a->start || !a->count || !a->off) goto fail;
     for (d = 0; d < dst; ++d) {
-        double c = (d + 0.5) * scale - 0.5;
-        int first = (int)ceil(c - radius), last = (int)floor(c + radius);
+        float c = ((float)d + 0.5f) * scale - 0.5f;
+        int first = (int)ceilf(c - radius), last = (int)floorf(c + radius);
         if (first < 0) first = 0;
         if (last >= src) last = src - 1;
         if (last < first) first = last = (int)(c + 0.5) < 0 ? 0 : ((int)(c + 0.5) >= src ? src - 1 : (int)(c + 0.5));
         a->start[d] = first; a->count[d] = last - first + 1; a->off[d] = total; total += a->count[d];
     }
-    a->w = malloc(sizeof(int16_t) * total);
+    a->w = bump_alloc(bp, sizeof(int16_t) * total);
     if (!a->w) goto fail;
     for (d = 0; d < dst; ++d) {
-        double c = (d + 0.5) * scale - 0.5, sum = 0;
+        float c = ((float)d + 0.5f) * scale - 0.5f, sum = 0;
         int isum = 0, best = 0;
-        double bd = 1e30;
+        float bd = 1e30f;
         for (j = 0; j < a->count[d]; ++j) {
-            double x = a->start[d] + j - c;
+            float x = (float)(a->start[d] + j) - c;
             sum += lanczos3(x / fs);
-            if (fabs(x) < bd) { bd = fabs(x); best = j; }
+            if (fabsf(x) < bd) { bd = fabsf(x); best = j; }
         }
         for (j = 0; j < a->count[d]; ++j) {
-            double wv = fabs(sum) < 1e-12 ? (j == best) : lanczos3((a->start[d] + j - c) / fs) / sum;
-            long q = lround(wv * ONE);
+            float wv = fabsf(sum) < 1e-6f ? (float)(j == best) : lanczos3(((float)(a->start[d] + j) - c) / fs) / sum;
+            long q = (long)floorf(wv * ONE + 0.5f);
             a->w[a->off[d] + j] = (int16_t)q;
             isum += (int)q;
         }
@@ -58,19 +82,21 @@ static int axis_build(Axis *a, int src, int dst) {
     (void)o;
     return 1;
 fail:
-    axis_free(a);
+    axis_free(a, bp);
     return 0;
 }
 
-static int box(const uint8_t *src, int ss, int sw, int sh, uint8_t *dst, int ds, int dw, int dh) {
-    uint32_t *acc = malloc(sizeof(uint32_t) * sw);
-    int *xb = malloc(sizeof(int) * (dw + 1));
+static int box(const uint8_t *src, int ss, int sw, int sh, uint8_t *dst, int ds, int dw, int dh, float ex, float ey, Bump *bp) {
+    uint32_t *acc = bump_alloc(bp, sizeof(uint32_t) * sw);
+    int *xb = bump_alloc(bp, sizeof(int) * (dw + 1));
     int dy, dx, x;
-    if (!acc || !xb) { free(acc); free(xb); return 0; }
-    for (dx = 0; dx <= dw; ++dx) xb[dx] = (int)((long long)dx * sw / dw);
+    if (!acc || !xb) { bump_free(bp, acc); bump_free(bp, xb); return 0; }
+    for (dx = 0; dx <= dw; ++dx) { xb[dx] = (int)((float)dx * ex / (float)dw); if (xb[dx] > sw) xb[dx] = sw; }
     for (dy = 0; dy < dh; ++dy) {
-        int y0 = (int)((long long)dy * sh / dh), y1 = (int)((long long)(dy + 1) * sh / dh), y;
+        int y0 = (int)((float)dy * ey / (float)dh), y1 = (int)((float)(dy + 1) * ey / (float)dh), y;
+        if (y1 > sh) y1 = sh;
         if (y1 <= y0) y1 = y0 + 1;
+        if (y0 >= sh) { y0 = sh - 1; y1 = sh; }
         memset(acc, 0, sizeof(uint32_t) * sw);
         for (y = y0; y < y1; ++y) {
             const uint8_t *r = src + (size_t)y * ss;
@@ -80,6 +106,7 @@ static int box(const uint8_t *src, int ss, int sw, int sh, uint8_t *dst, int ds,
             int x0 = xb[dx], x1 = xb[dx + 1];
             uint32_t sum = 0, n, rc, v;
             if (x1 <= x0) x1 = x0 + 1;
+            if (x0 >= sw) { x0 = sw - 1; x1 = sw; }
             for (x = x0; x < x1; ++x) sum += acc[x];
             n = (uint32_t)(x1 - x0) * (uint32_t)(y1 - y0);
             rc = (65536u + n / 2) / n;
@@ -87,20 +114,20 @@ static int box(const uint8_t *src, int ss, int sw, int sh, uint8_t *dst, int ds,
             dst[(size_t)dy * ds + dx] = (uint8_t)(v > 255 ? 255 : v);
         }
     }
-    free(acc); free(xb);
+    bump_free(bp, acc); bump_free(bp, xb);
     return 1;
 }
 
-static int lanczos(const uint8_t *src, int ss, int sw, int sh, uint8_t *dst, int ds, int dw, int dh) {
+static int lanczos(const uint8_t *src, int ss, int sw, int sh, uint8_t *dst, int ds, int dw, int dh, float ex, float ey, Bump *bp) {
     Axis ax, ay;
     int32_t *acc;
     uint16_t *row;
     int dy, dx, j, x;
-    if (!axis_build(&ax, sw, dw)) return 0;
-    if (!axis_build(&ay, sh, dh)) { axis_free(&ax); return 0; }
-    acc = malloc(sizeof(int32_t) * sw);
-    row = malloc(sizeof(uint16_t) * sw);
-    if (!acc || !row) { free(acc); free(row); axis_free(&ax); axis_free(&ay); return 0; }
+    if (!axis_build(&ax, sw, dw, ex, bp)) return 0;
+    if (!axis_build(&ay, sh, dh, ey, bp)) { axis_free(&ax, bp); return 0; }
+    acc = bump_alloc(bp, sizeof(int32_t) * sw);
+    row = bump_alloc(bp, sizeof(uint16_t) * sw);
+    if (!acc || !row) { bump_free(bp, acc); bump_free(bp, row); axis_free(&ax, bp); axis_free(&ay, bp); return 0; }
     for (dy = 0; dy < dh; ++dy) {
         const int16_t *wy = ay.w + ay.off[dy];
         int cnt = ay.count[dy];
@@ -128,19 +155,38 @@ static int lanczos(const uint8_t *src, int ss, int sw, int sh, uint8_t *dst, int
             dst[(size_t)dy * ds + dx] = (uint8_t)(s < 0 ? 0 : s > 255 ? 255 : s);
         }
     }
-    free(acc); free(row); axis_free(&ax); axis_free(&ay);
+    bump_free(bp, acc); bump_free(bp, row); axis_free(&ax, bp); axis_free(&ay, bp);
     return 1;
 }
 
-int imgscale_plane(const uint8_t *src, int ss, int sw, int sh, uint8_t *dst, int ds, int dw, int dh, int mode) {
-    if (sw == dw && sh == dh) {
+int imgscale_plane_e(const uint8_t *src, int ss, int sw, int sh, uint8_t *dst, int ds, int dw, int dh,
+                     int mode, float ex, float ey, Bump *bp) {
+    if (sw == dw && sh == dh && ex == (float)sw && ey == (float)sh) {
         int y;
         for (y = 0; y < sh; ++y) memcpy(dst + (size_t)y * ds, src + (size_t)y * ss, sw);
         return 1;
     }
     if (mode == IMGSCALE_AUTO)
-        mode = (sw >= 3 * dw && sh >= 3 * dh) ? IMGSCALE_BOX : IMGSCALE_LANCZOS;
+        mode = (ex >= 3.0f * (float)dw && ey >= 3.0f * (float)dh) ? IMGSCALE_BOX : IMGSCALE_LANCZOS;
     if (mode == IMGSCALE_BOX && (dw > sw || dh > sh)) mode = IMGSCALE_LANCZOS;
-    return mode == IMGSCALE_BOX ? box(src, ss, sw, sh, dst, ds, dw, dh)
-                                : lanczos(src, ss, sw, sh, dst, ds, dw, dh);
+    return mode == IMGSCALE_BOX ? box(src, ss, sw, sh, dst, ds, dw, dh, ex, ey, bp)
+                                : lanczos(src, ss, sw, sh, dst, ds, dw, dh, ex, ey, bp);
+}
+
+int imgscale_plane_b(const uint8_t *src, int ss, int sw, int sh, uint8_t *dst, int ds, int dw, int dh,
+                     int mode, Bump *bp) {
+    return imgscale_plane_e(src, ss, sw, sh, dst, ds, dw, dh, mode, (float)sw, (float)sh, bp);
+}
+
+int imgscale_plane(const uint8_t *src, int ss, int sw, int sh, uint8_t *dst, int ds, int dw, int dh, int mode) {
+    return imgscale_plane_b(src, ss, sw, sh, dst, ds, dw, dh, mode, NULL);
+}
+
+void imgscale_prepare(void) { lut_init(); }
+
+/* Worst-case arena bytes for one imgscale_plane_b() call. */
+size_t imgscale_arena_bytes(int sw, int sh, int dw, int dh) {
+    size_t axw = (size_t)dw * (4 + 4 + sizeof(size_t)) + ((size_t)6 * (size_t)(sw > dw ? sw : dw) + 3U * (size_t)dw + 64U) * 2U + 64U;
+    size_t axh = (size_t)dh * (4 + 4 + sizeof(size_t)) + ((size_t)6 * (size_t)(sh > dh ? sh : dh) + 3U * (size_t)dh + 64U) * 2U + 64U;
+    return axw + axh + (size_t)sw * 6U + (size_t)dw * 4U + 256U;
 }

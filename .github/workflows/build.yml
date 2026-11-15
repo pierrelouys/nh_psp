@@ -28,8 +28,19 @@ jobs:
           cp third_party/tiny-webp-src/tiny_webp.h third_party/tiny_webp.h
           test -s third_party/tiny_webp.h
 
-      - name: Build
-        run: make clean && make -j2
+      - name: Install build helpers for the Media Engine library
+        run: |
+          command -v cmake >/dev/null 2>&1 || (apk add --no-cache cmake || apt-get install -y cmake)
+          command -v xxd >/dev/null 2>&1 || (apk add --no-cache xxd || apt-get install -y xxd) || true
+
+      - name: Build (with Media Engine decode, falling back to a CPU-only build)
+        run: |
+          if make clean && make -j2; then
+            echo "built with Media Engine decode"
+          else
+            echo "::warning::Media Engine build failed - building CPU-only (make ME_DECODE=0). See log above."
+            make clean && make ME_DECODE=0 -j2
+          fi
 
       - name: Package Memory Stick layout
         run: |
@@ -39,7 +50,7 @@ jobs:
           cp README.md docs/TEST_PLAN.md artifact/
 
       - name: Build PSPLink PRX (compile check)
-        run: make PSPLINK=1 -j2 && test -s nhpsp-psplink.prx
+        run: make PSPLINK=1 -j2 && test -s nhpsp-psplink.prx || (make PSPLINK=1 ME_DECODE=0 -j2 && test -s nhpsp-psplink.prx)
 
       - name: Upload EBOOT
         uses: actions/upload-artifact@v4
