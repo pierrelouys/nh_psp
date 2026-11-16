@@ -36,12 +36,13 @@ typedef struct {
     size_t bytes;
     size_t cap;
     size_t max_bytes;
+    int overflow;          /* the response exceeded max_bytes */
 } MemSink;
 
 static size_t write_mem(void *ptr, size_t size, size_t nmemb, void *userdata) {
     MemSink *sink = (MemSink *)userdata;
     size_t n = size * nmemb;
-    if (n > sink->max_bytes || sink->bytes > sink->max_bytes - n) return 0;
+    if (n > sink->max_bytes || sink->bytes > sink->max_bytes - n) { sink->overflow = 1; return 0; }
     if (sink->bytes + n > sink->cap) {
         size_t next = sink->cap ? sink->cap : 16384;
         while (next < sink->bytes + n) {
@@ -725,7 +726,11 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
     }
     if (rc != CURLE_OK) {
         const char *e = rc == CURLE_ABORTED_BY_CALLBACK ? "Cancelled" : errbuf[0] ? errbuf : curl_easy_strerror(rc);
-        char tls_sum[200];
+        char tls_sum[200], big[96];
+        if (sink.overflow) {   /* our own size cap stopped it: not a network problem */
+            snprintf(big, sizeof(big), "Response is larger than the %lu KiB limit", (unsigned long)(max_bytes / 1024u));
+            e = big;
+        }
         log_http_error(url, rc, code, os_errno, e, primary);
         if (is_tls_error(rc)) {
             tls_report(g_curl, url, rc, errbuf, "cache/curl-last.log", tls_sum, sizeof(tls_sum));
@@ -788,12 +793,13 @@ typedef struct {
     size_t bytes;
     size_t cap;
     size_t max_bytes;
+    int overflow;          /* the response exceeded max_bytes */
 } ParallelMemSink;
 
 static size_t write_parallel_mem(void *ptr, size_t size, size_t nmemb, void *userdata) {
     ParallelMemSink *sink = (ParallelMemSink *)userdata;
     size_t n = size * nmemb;
-    if (n > sink->max_bytes || sink->bytes > sink->max_bytes - n) return 0;
+    if (n > sink->max_bytes || sink->bytes > sink->max_bytes - n) { sink->overflow = 1; return 0; }
     if (sink->bytes + n > sink->cap) {
         size_t next = sink->cap ? sink->cap : 16384;
         while (next < sink->bytes + n) {
@@ -904,8 +910,12 @@ static int parallel_get_once(int slot, const char *url, unsigned char **data, si
     if (psp_resolve) curl_slist_free_all(psp_resolve);
 
     if (rc != CURLE_OK) {
-        if (error && error_cap)
-            snprintf(error, error_cap, "%s", rc == CURLE_ABORTED_BY_CALLBACK ? "Cancelled" : errbuf[0] ? errbuf : curl_easy_strerror(rc));
+        if (error && error_cap) {
+            if (sink.overflow)   /* our own size cap stopped it: not a network problem */
+                snprintf(error, error_cap, "Response is larger than the %lu KiB limit", (unsigned long)(max_bytes / 1024u));
+            else
+                snprintf(error, error_cap, "%s", rc == CURLE_ABORTED_BY_CALLBACK ? "Cancelled" : errbuf[0] ? errbuf : curl_easy_strerror(rc));
+        }
         free(sink.data);
         return 0;
     }

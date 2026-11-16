@@ -54,7 +54,7 @@ static int load_thumb_url(Gallery *g, const char *url, const char *decode_note){
     unsigned char *data=NULL; size_t len=0; long s=0;
     if(!url || !*url) return 0;
     unsigned int t0=nh_ms();
-    if(!http_get_to_memory(url,&data,&len,512*1024,&s)){nh_diag("THUMB gallery=%d download FAILED after %ums: %s",g->id,nh_ms()-t0,nh_last_error());return 0;}
+    if(!http_get_to_memory(url,&data,&len,NH_THUMB_MAX_BYTES,&s)){nh_diag("THUMB gallery=%d download FAILED after %ums: %s",g->id,nh_ms()-t0,nh_last_error());return 0;}
     unsigned int t1=nh_ms();
     ui_loading_note(decode_note && *decode_note ? decode_note : "Decoding image");
     http_set_activity(decode_note && *decode_note ? decode_note : "Decoding thumbnail");
@@ -140,7 +140,7 @@ static int thumb_download_worker(SceSize args, void *argp) {
     if (!job) return -1;
     t0 = nh_ms();
     job->ok = http_get_to_memory_threaded(job->url, &job->data, &job->len,
-                                          512 * 1024, &job->status,
+                                          NH_THUMB_MAX_BYTES, &job->status,
                                           &job->fallback_worked,
                                           &job->curl_code,
                                           job->error, sizeof(job->error), job->slot);
@@ -271,7 +271,10 @@ void nh_load_thumbs(Gallery *out,int count){
             unsigned int pend_t0[MAX_GALLERIES];
             memset(pend_ia,0,sizeof(pend_ia));
             memset(pend_t0,0,sizeof(pend_t0));
-            while(finished<active || me_pending>0){
+            for(;;){
+                int waiting=0;
+                for(int i=0;i<count;i++) if(started[i] && jobs[i].done && !processed[i]) waiting++;
+                if(!(finished<active || me_pending>0 || waiting>0)) break;
                 int newly_finished=0, progressed=0;
                 http_cancel_poll();     /* Triangle: workers see the flag and abort their transfers */
                 finished=0;
@@ -300,6 +303,10 @@ void nh_load_thumbs(Gallery *out,int count){
                     if(!processed[i]){
                         unsigned int dt;
                         int ok=0;
+                        /* An image the Media Engine decodes waits for the ME when it is busy; it is never
+                         * decoded on the CPU instead (a CPU JPEG decode took ~1 s against ~80 ms on the ME). */
+                        if(me_pending>0 && job->ok && job->data && job->len &&
+                           image_me_wanted(job->data,job->len,96,96)) continue;
                         processed[i]=1;
                         ++newly_finished;
                         if(job->ok && job->data && job->len){
@@ -314,14 +321,14 @@ void nh_load_thumbs(Gallery *out,int count){
                             }
                             dt=nh_ms();
                             /* Free Media Engine? Give it this image and keep the CPU for the next one. */
-                            if(me_pending==0) ia=image_async_begin(job->data,job->len,96,96);
+                            ia=image_async_begin(job->data,job->len,96,96);   /* NULL: not an ME format */
                             if(ia){
                                 pend_ia[i]=ia; pend_t0[i]=dt; ++me_pending;
                                 nh_diag("THUMB PIPE gallery=%d decode on Media Engine (%d other downloads active)",
                                         out[i].id, active - finished);
                                 continue;
                             }
-                            nh_diag("THUMB PIPE gallery=%d decode-start while %d other downloads active",
+                            nh_diag("THUMB PIPE gallery=%d CPU decode (format the ME cannot decode), %d other downloads active",
                                     out[i].id, active - finished);
                             ok=image_load_memory(job->data,job->len,
                                                  &out[i].thumb_pixels,&out[i].thumb_w,

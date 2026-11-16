@@ -846,67 +846,6 @@ int ui_main_menu(void){
     }
 }
 
-/* Software keyboard: no GU, no extra libraries, no allocations. */
-static int ui_text_input_current(const char *title,char *buf,size_t cap){
-    static const char rows[4][11]={"1234567890","qwertyuiop","asdfghjkl-","zxcvbnm.:\""};
-    static const char *bottom[4]={"SPACE","DEL","CLEAR","OK"};
-    enum{COLS=10,CW=44,CH=23,GX=20,GY=66,STEP=27};
-    size_t len=strlen(buf);
-    int row=1,col=0;
-    ui_wait_buttons_released();
-    for(;;){
-        ui_clear(UI_COLOR_BG);
-        font_draw(10,8,1,title,UI_COLOR_ALT);
-        ui_fill_rect(8,22,464,1,UI_COLOR_LINE);
-        ui_outline_rect(12,30,456,22,UI_COLOR_LINE);
-        char shown[160];
-        const char *t=buf;
-        while(font_width(1,t)>420&&*t)t++;
-        snprintf(shown,sizeof(shown),"%s_",t);
-        font_draw(20,36,1,shown,UI_COLOR_FG);
-        for(int r=0;r<4;r++)for(int c=0;c<COLS;c++){
-            int x=GX+c*CW,y=GY+r*STEP;
-            int active=(r==row&&c==col);
-            ui_outline_rect(x,y,CW-4,CH,active?UI_COLOR_ACCENT:UI_COLOR_LINE);
-            char b[2]={rows[r][c],0};
-            font_draw(x+18,y+6,1,b,active?UI_COLOR_ACCENT:UI_COLOR_FG);
-        }
-        for(int c=0;c<4;c++){
-            int x=GX+c*110,y=GY+4*STEP,active=(row==4&&c==col);
-            ui_outline_rect(x,y,106,CH,active?UI_COLOR_ACCENT:UI_COLOR_LINE);
-            font_draw(x+53-font_width(1,bottom[c])/2,y+6,1,bottom[c],active?UI_COLOR_ACCENT:UI_COLOR_FG);
-        }
-        draw_footer(SYM_CROSS " Type  " SYM_SQUARE " Space  " SYM_CIRCLE " Del  START Go  " SYM_TRIANGLE " Cancel");
-        ui_present();
-        int p=ui_poll();
-        if(!p)continue;
-        if(p&PSP_CTRL_TRIANGLE)return 0;
-        if(p&PSP_CTRL_START){if(len>0)return 1;}
-        else if(p&PSP_CTRL_SQUARE){if(len+1<cap){buf[len++]=' ';buf[len]=0;}}
-        else if(p&PSP_CTRL_CIRCLE){if(len>0)buf[--len]=0;}
-        else if(p&PSP_CTRL_UP){
-            if(row==4)col=col*COLS/4+1;
-            row=row==0?4:row-1;
-            if(row==4)col=col*4/COLS;
-        }
-        else if(p&PSP_CTRL_DOWN){
-            if(row==3)col=col*4/COLS;
-            else if(row==4)col=col*COLS/4+1;
-            row=row==4?0:row+1;
-        }
-        else if(p&PSP_CTRL_LEFT){int m=row==4?4:COLS;if(--col<0)col=m-1;}
-        else if(p&PSP_CTRL_RIGHT){int m=row==4?4:COLS;if(++col>=m)col=0;}
-        else if(p&PSP_CTRL_CROSS){
-            if(row<4){if(len+1<cap){buf[len++]=rows[row][col];buf[len]=0;}}
-            else if(col==0){if(len+1<cap){buf[len++]=' ';buf[len]=0;}}
-            else if(col==1){if(len>0)buf[--len]=0;}
-            else if(col==2){buf[0]=0;len=0;}
-            else if(len>0)return 1;
-        }
-    }
-}
-
-
 static void text_to_ucs2(const char *src,unsigned short *dst,int cap){
     int n=0;const unsigned char *p=(const unsigned char*)(src?src:"");
     while(*p&&n<cap-1){unsigned int cp;if(*p<0x80){cp=*p++;}else if((*p&0xE0)==0xC0&&p[1]){cp=((unsigned int)(p[0]&0x1F)<<6)|(p[1]&0x3F);p+=2;}else if((*p&0xF0)==0xE0&&p[1]&&p[2]){cp=((unsigned int)(p[0]&0x0F)<<12)|((unsigned int)(p[1]&0x3F)<<6)|(p[2]&0x3F);p+=3;}else{p++;continue;}if(cp>0xFFFF)cp='?';dst[n++]=(unsigned short)cp;}
@@ -1093,12 +1032,8 @@ static int ui_text_input_danzeff(const char *title,char *buf,size_t cap){
 }
 
 int ui_text_input(const char *title,char *buf,size_t cap){
-    if(title && !strcmp(title,"SEARCH")){
-        int mode=settings_search_input();
-        if(mode==1)return ui_text_input_sony(title,buf,cap);
-        if(mode==2)return ui_text_input_danzeff(title,buf,cap);
-    }
-    return ui_text_input_current(title,buf,cap);
+    if(settings_search_input()==1)return ui_text_input_sony(title,buf,cap);
+    return ui_text_input_danzeff(title,buf,cap);
 }
 
 int ui_pick_list(const char *title,const char *hint,const char *const *labels,int count){return ui_pick_list_at(title,hint,labels,count,0);}

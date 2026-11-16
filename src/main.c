@@ -312,7 +312,7 @@ static void run_search_menu(void){
 
 /* Settings: connection, display, thumbnail memory, input method, and pinned IPs. */
 static void run_settings(void){
-    static const char *input_names[]={"Current keyboard","Sony OSK","Danzeff (text only)"};
+    static const char *input_names[]={"Danzeff","Sony OSK"};
     char labels[10][96];const char *ptrs[10];
     int sel=0;
     for(;;){
@@ -322,7 +322,7 @@ static void run_settings(void){
         snprintf(labels[2],sizeof(labels[2]),"Show free memory: %s",settings_show_free_memory()?"ON":"OFF");
         snprintf(labels[3],sizeof(labels[3]),"Tate mode (rotate PSP): %s",settings_tate_mode()?"ON":"OFF");
         snprintf(labels[4],sizeof(labels[4]),"Load gallery thumbnails: %s",settings_load_thumbnails()?"ON":"OFF");
-        snprintf(labels[5],sizeof(labels[5]),"Search input: %s",input_names[im>=0&&im<=2?im:0]);
+        snprintf(labels[5],sizeof(labels[5]),"Keyboard: %s",input_names[im==1?1:0]);
         for(int i=0;i<3;i++)snprintf(labels[6+i],sizeof(labels[0]),"%s IP: %s",settings_host(i),settings_ip(i));
         snprintf(labels[9],sizeof(labels[9]),"Reset IPs to defaults");
         for(int i=0;i<10;i++)ptrs[i]=labels[i];
@@ -333,7 +333,7 @@ static void run_settings(void){
         else if(sel==2)settings_set_show_free_memory(!settings_show_free_memory());
         else if(sel==3)settings_set_tate_mode(!settings_tate_mode());
         else if(sel==4)settings_set_load_thumbnails(!settings_load_thumbnails());
-        else if(sel==5)settings_set_search_input((settings_search_input()+1)%3);
+        else if(sel==5)settings_set_search_input((settings_search_input()+1)%2);
         else if(sel>=6&&sel<=8){
             int h=sel-6;char ip[16];snprintf(ip,sizeof(ip),"%s",settings_ip(h));
             char title[48];snprintf(title,sizeof(title),"IP: %s",settings_host(h));

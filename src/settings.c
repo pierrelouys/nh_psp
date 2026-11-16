@@ -54,7 +54,7 @@ static void load(void) {
         else if (!strcmp(k, "show_free_memory")) S.show_free_memory = atoi(v) != 0;
         else if (!strcmp(k, "tate_mode")) S.tate_mode = atoi(v) != 0;
         else if (!strcmp(k, "load_thumbnails")) S.load_thumbnails = atoi(v) != 0;
-        else if (!strcmp(k, "search_input")) { int n=atoi(v); if(n>=0&&n<=2) S.search_input=n; }
+        else if (!strcmp(k, "search_input")) { int n=atoi(v); S.search_input = (n==1) ? 1 : 0; }   /* 1 = Sony OSK; anything else = Danzeff */
         else if (!strcmp(k, "reader_scroll_speed")) { int n=atoi(v); if(n>=1&&n<=10) S.reader_scroll_speed=n; }
         else if (k[0] == 'i' && k[1] == 'p' && k[2] >= '0' && k[2] <= '2' && !k[3] && settings_valid_ip(v))
             snprintf(S.ip[k[2] - '0'], sizeof(S.ip[0]), "%s", v);
@@ -81,7 +81,7 @@ void settings_set_logging(int on) { load(); S.logging = on != 0; save(); }
 void settings_set_show_free_memory(int on) { load(); S.show_free_memory = on != 0; save(); }
 void settings_set_tate_mode(int on) { load(); S.tate_mode = on != 0; save(); }
 void settings_set_load_thumbnails(int on) { load(); S.load_thumbnails = on != 0; save(); }
-void settings_set_search_input(int mode) { load(); if(mode>=0&&mode<=2){S.search_input=mode;save();} }
+void settings_set_search_input(int mode) { load(); if(mode==0||mode==1){S.search_input=mode;save();} }
 void settings_set_reader_scroll_speed(int speed) { load(); if(speed<1)speed=1;
 if(speed>10)speed=10;S.reader_scroll_speed=speed;save(); }
 const char *settings_host(int i) { return HOST[i]; }

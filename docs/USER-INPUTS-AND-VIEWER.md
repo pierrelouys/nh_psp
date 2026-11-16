@@ -45,7 +45,7 @@ gallery-cover thumbnail.
 
 ## Search input and history
 
-Settings cycles among **Current keyboard**, **Sony OSK**, and **Danzeff**.
+Settings switches the keyboard between **Danzeff** (default) and **Sony OSK**.
 Danzeff uses the analog stick to select a 3×3 cell and TRIANGLE/SQUARE/CROSS/
 CIRCLE to choose one of its four characters. LEFT/RIGHT moves the text cursor;
 L switches between letters and numbers; holding R applies shift. UP deletes,

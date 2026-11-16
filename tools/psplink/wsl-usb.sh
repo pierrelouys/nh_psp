@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# WSL2 helper: make the PSP (USB 054c:01c9) visible inside WSL via usbipd-win.
-# Sourced by test-psplink.sh. Needs die/say/warn and SCRIPT_DIR to be defined.
+# WSL2 USB/IP bridge for the PSP Type-B interface (054c:01c9).
+# Sourced by run.sh; expects die/say/warn and SCRIPT_DIR to be defined.
+
 is_wsl() {
     [[ -r /proc/sys/kernel/osrelease ]] && grep -qiE 'microsoft|wsl' /proc/sys/kernel/osrelease
 }
@@ -20,21 +21,18 @@ psp_usb_visible_in_linux() {
 }
 
 ensure_wsl_psp_attached() {
-    local powershell output row busid state win_script attach_script ps1_path attempt
+    local powershell output row busid state win_script attempt
 
     is_wsl || return 0
     if psp_usb_visible_in_linux; then
-        say "PSP Type-B USB device is visible inside WSL (054c:01c9)."
+        say "PSP Type-B USB device is already visible inside WSL (054c:01c9)."
         return 0
     fi
 
     powershell="${POWERSHELL_BIN:-powershell.exe}"
-    command -v "$powershell" >/dev/null 2>&1 || die "WSL cannot see the PSP USB device, and $powershell is unavailable. Install usbipd-win on Windows, then run this script again."
+    command -v "$powershell" >/dev/null 2>&1 || die "WSL cannot see the PSP USB device, and $powershell is unavailable. Install usbipd-win on Windows, then retry."
 
     say "WSL detected: checking Windows USB passthrough (usbipd-win)."
-    # Do not assume usbipd-win is already installed or that this PowerShell
-    # process inherited its updated PATH. Resolve the executable explicitly;
-    # when missing, offer the official interactive winget installation.
     if ! output="$("$powershell" -NoProfile -ExecutionPolicy Bypass -Command '
 $ErrorActionPreference = "Stop"
 function Find-Usbipd {
@@ -57,7 +55,7 @@ if (-not $usbipd) {
         Write-Error "usbipd-win is not installed and winget is unavailable. Install it from https://github.com/dorssel/usbipd-win/releases, then rerun this script."
         exit 127
     }
-    Write-Host "[setup] usbipd-win is missing. Installing the official package with winget; approve any installer/UAC prompts..."
+    Write-Host "[setup] usbipd-win is missing. Installing the official package with winget; approve the installer if prompted..."
     & $winget.Source install --interactive --exact dorssel.usbipd-win
     if ($LASTEXITCODE -ne 0) {
         Write-Error "winget could not install usbipd-win (exit $LASTEXITCODE). Install it manually from https://github.com/dorssel/usbipd-win/releases."
@@ -66,66 +64,52 @@ if (-not $usbipd) {
     $usbipd = Find-Usbipd
 }
 if (-not $usbipd) {
-    Write-Error "usbipd-win installation finished, but usbipd.exe is still not on PATH or in its standard install directory. Close/reopen Windows terminals and rerun this script."
+    Write-Error "usbipd-win installation finished, but usbipd.exe is still unavailable. Close/reopen Windows terminals and retry."
     exit 127
 }
-Write-Host "[setup] Using usbipd at $usbipd"
 & $usbipd list
 exit $LASTEXITCODE
 ' 2>&1)"; then
         printf '%s\n' "$output" >&2
-        die "Could not run usbipd. The diagnostic above explains whether installation failed or the Windows USBIPD service/tool is unavailable."
+        die "Could not query usbipd. Install/repair usbipd-win and verify its Windows service is running."
     fi
     output="$(printf '%s\n' "$output" | tr -d '\r')"
     row="$(printf '%s\n' "$output" | awk 'tolower($0) ~ /054c:01c9|psp type b|sony psp/ { print; exit }')"
     if [[ -z "$row" ]]; then
         printf '%s\n' "$output" >&2
-        die "Windows usbipd does not list a PSP Type-B device (054c:01c9). Make sure the PSP is running PSPLink, install the PSP Type-B libusb-win32 driver with Zadig as described in the PSPDEV WSL guide, reconnect it, then rerun this script."
+        die "Windows usbipd does not list a PSP Type-B device (054c:01c9). Launch PSPLINK on the PSP, reconnect USB, and verify the PSP Type-B driver."
     fi
 
     busid="$(awk '{ for (i=1; i<=NF; i++) if ($i ~ /^[0-9]+-[0-9]+$/) { print $i; exit } }' <<< "$row")"
-    [[ -n "$busid" ]] || { printf '%s\n' "$row" >&2; die "Found a PSP row in usbipd output but could not parse its BUSID."; }
-    if grep -qiE '\bNot shared\b' <<< "$row"; then
-        state="Not shared"
-    elif grep -qiE '\bAttached\b' <<< "$row"; then
+    [[ -n "$busid" ]] || { printf '%s\n' "$row" >&2; die "Found the PSP in usbipd output but could not parse its BUSID."; }
+
+    if grep -qiE '\bAttached\b' <<< "$row"; then
         state="Attached"
+    elif grep -qiE '\bNot shared\b' <<< "$row"; then
+        state="Not shared"
     elif grep -qiE '\bShared\b' <<< "$row"; then
         state="Shared"
     else
         state="Unknown"
     fi
+    say "Windows reports PSP BUSID $busid ($state)."
 
-    if [[ "$state" == "Attached" ]]; then
-        warn "usbipd reports $busid as attached, but Linux cannot see it yet. Checking WSL USB/IP visibility..."
-    else
-        say "PSP found in Windows as BUSID $busid ($state). Requesting Windows elevation to attach it to WSL."
+    command -v wslpath >/dev/null 2>&1 || die "wslpath is required to invoke the Windows USB attach helper."
+    win_script="$(wslpath -w "$SCRIPT_DIR/attach-psp-wsl.ps1")"
+    # The PowerShell helper requests UAC only when a persistent usbipd bind is
+    # missing. Normal attach operations are performed unelevated.
+    if ! "$powershell" -NoProfile -ExecutionPolicy Bypass -File "$win_script" -BusId "$busid"; then
+        die "usbipd could not attach PSP BUSID $busid. Check the Windows error above."
     fi
 
-    ps1_path="$SCRIPT_DIR/attach-psp-wsl.ps1"
-    [[ -f "$ps1_path" ]] || die "Missing WSL helper: $ps1_path"
-    command -v wslpath >/dev/null 2>&1 || die "wslpath is required to invoke the WSL USB attach helper."
-    win_script="$(wslpath -w "$ps1_path")"
-    # The helper is run in one elevated PowerShell process so first-time bind
-    # and attach need only one UAC confirmation.
-    attach_script="$(cat <<PSCMD
-\$argLine = '-NoProfile -ExecutionPolicy Bypass -File "$win_script" -BusId $busid'
-\$p = Start-Process -FilePath 'powershell.exe' -ArgumentList \$argLine -Verb RunAs -Wait -PassThru
-exit \$p.ExitCode
-PSCMD
-)"
-    if ! "$powershell" -NoProfile -Command "$attach_script"; then
-        die "Windows refused or failed to attach PSP BUSID $busid. See the elevated PowerShell error and usbipd list output."
-    fi
-
-    for attempt in $(seq 1 20); do
+    for ((attempt = 1; attempt <= 20; attempt++)); do
         if psp_usb_visible_in_linux; then
-            say "PSP USB passthrough is now visible inside WSL."
+            say "PSP USB passthrough is visible inside WSL."
             return 0
         fi
         sleep 1
     done
 
     printf '%s\n' "$output" >&2
-    die "usbipd attach returned, but WSL still cannot see 054c:01c9. Check that usbipd shows Attached and that this WSL2 distro has USB/IP support."
+    die "usbipd attach completed, but WSL still cannot see 054c:01c9. Verify usbipd reports Attached and update WSL with 'wsl --update' if needed."
 }
-

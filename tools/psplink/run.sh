@@ -5,7 +5,7 @@
 #
 #   tools/psplink/run.sh               build, stage, launch, follow errors.log
 #   tools/psplink/run.sh --build-only  build and stage only
-#   PSPLINK_PORT=10000  JOBS=2  USBHOSTFS_SUDO=0  (environment overrides)
+#   PSPLINK_PORT=10000  JOBS=N  USBHOSTFS_SUDO=auto|0|1  (environment overrides; JOBS defaults to nproc)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -61,7 +61,7 @@ if [[ ! -s "$ROOT/third_party/tiny_webp.h" ]]; then
   command -v curl >/dev/null 2>&1 || die "third_party/tiny_webp.h is missing and curl is not installed to fetch it."
 fi
 say "Building $APP as a PSPLink PRX"
-make -C "$ROOT" PSPLINK=1 -j"${JOBS:-2}"
+make -C "$ROOT" PSPLINK=1 -j"${JOBS:-$(nproc)}"
 
 BUILT_PRX="$ROOT/$APP-psplink.prx"
 BUILT_ELF="$ROOT/$APP-psplink.elf"
@@ -96,11 +96,35 @@ HOSTFS_LOG="$HOST_DIR/usbhostfs.log"
 # immediately; the app appends to it, so follow only what this launch adds.
 touch "$APP_LOG"
 LOG_START_LINE=$(( $(wc -l < "$APP_LOG") + 1 ))
+# usbhostfs_pc has to open the PSP's USB node read/write. sudo is asked for only when that is not already
+# possible: the node is user-accessible (udev rule from install-udev-rule.sh), or such a rule is installed.
+# USBHOSTFS_SUDO=1 forces sudo, USBHOSTFS_SUDO=0 never uses it.
+psp_usb_node() {
+  local d
+  for d in "${SYSFS_USB:-/sys/bus/usb/devices}"/*; do
+    [[ -r "$d/idVendor" && -r "$d/idProduct" ]] || continue
+    [[ "$(<"$d/idVendor")" == 054c && "$(<"$d/idProduct")" == 01c9 ]] || continue
+    printf '/dev/bus/usb/%03d/%03d\n' "$((10#$(<"$d/busnum")))" "$((10#$(<"$d/devnum")))"
+    return 0
+  done
+  return 1
+}
+usb_access_without_sudo() {
+  local node
+  if node="$(psp_usb_node)"; then [[ -r "$node" && -w "$node" ]]; return; fi
+  # PSP not enumerated yet (PSPLink starts later): rely on an installed udev rule for it.
+  grep -qsiE '054c.*01c9|01c9.*054c' /etc/udev/rules.d/*.rules /usr/lib/udev/rules.d/*.rules /lib/udev/rules.d/*.rules
+}
 SUDO=()
-if [[ "$(uname -s)" == Linux && "${EUID:-$(id -u)}" -ne 0 && "${USBHOSTFS_SUDO:-1}" != 0 ]]; then
-  command -v sudo >/dev/null 2>&1 || die "sudo is needed to access USB (or set USBHOSTFS_SUDO=0 if your udev rules allow it)."
-  sudo -v
-  SUDO=(sudo)
+if [[ "$(uname -s)" == Linux && "${EUID:-$(id -u)}" -ne 0 && "${USBHOSTFS_SUDO:-auto}" != 0 ]]; then
+  if [[ "${USBHOSTFS_SUDO:-auto}" == 1 ]] || ! usb_access_without_sudo; then
+    command -v sudo >/dev/null 2>&1 || die "sudo is needed to access the PSP's USB device (or run tools/psplink/install-udev-rule.sh once, or set USBHOSTFS_SUDO=0)."
+    say "USB access needs elevation; asking for sudo (tools/psplink/install-udev-rule.sh avoids this)."
+    sudo -v
+    SUDO=(sudo)
+  else
+    say "USB access to the PSP is already permitted; not using sudo."
+  fi
 fi
 
 say "Starting usbhostfs_pc on port $PORT (host0:/ = $HOST_DIR)"

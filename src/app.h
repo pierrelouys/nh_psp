@@ -110,12 +110,16 @@ int font_width(int scale, const char *s);
 int image_load_fit(const char *path, uint32_t **pixels, int *w, int *h);
 int image_load_memory(const unsigned char *data, size_t len, uint32_t **pixels, int *w, int *h, int max_w, int max_h);
 void image_decode_batch_begin(void);
-/* Media Engine offload: start decoding on the ME (returns NULL if it is busy,
- * unavailable or cannot take this image - decode on the CPU then). `data` must
+/* Media Engine offload: start decoding on the ME (returns NULL when this is not an ME format, see
+ * image_me_wanted(); the caller must not start a second job while one is in flight). `data` must
  * stay valid until image_async_poll() returns non-zero. poll: 0 pending,
  * 1 ok (pixels malloc'd), -1 failed (image_last_error()). */
 int me_start(void);   /* Media Engine decode offload; 1 = running (see me_host.h) */
 typedef struct ImageAsync ImageAsync;
+/* 1 when the Media Engine decodes this image (lossy WebP / baseline JPEG within the pixel limit). Such an
+ * image is never decoded on the CPU: the caller waits for the ME. 0 means a format the ME has no decoder
+ * for (PNG, progressive JPEG, ...), which the CPU decoders handle. */
+int image_me_wanted(const unsigned char *data, size_t len, int max_w, int max_h);
 ImageAsync *image_async_begin(const unsigned char *data, size_t len, int max_w, int max_h);
 int image_async_poll(ImageAsync *a, uint32_t **pixels, int *w, int *h);
 void image_decode_batch_end(void);
@@ -144,6 +148,9 @@ void http_shutdown(void);
 void http_drop_connections(void);   /* close kept-alive connections; call before tearing the net stack down */
 int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes, long timeout_sec, HttpInfo *info);
 int http_get_to_file(const char *url, const char *path, long *status);
+/* Largest list/cover thumbnail response accepted. Covers are sometimes served as large PNGs (one was
+ * just over 512 KiB); they are decoded by streaming, so the cap only bounds the compressed download. */
+#define NH_THUMB_MAX_BYTES (2u * 1024u * 1024u)
 int http_get_to_memory(const char *url, unsigned char **data, size_t *len, size_t max_bytes, long *status);
 int http_get_to_memory_threaded(const char *url, unsigned char **data, size_t *len,
                                  size_t max_bytes, long *status, int *fallback_worked,

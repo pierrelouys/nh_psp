@@ -64,35 +64,31 @@ typedef struct {
 
 static void image_clock_boost_begin(ImageClockBoost *clock) {
     int rc;
-    static int logged_unreachable;
+    static int logged_unreachable;      /* once the clock proved immovable, stop retrying (and waiting) */
     if (!clock) return;
     memset(clock, 0, sizeof(*clock));
     clock->cpu = scePowerGetCpuClockFrequency();
     clock->bus = scePowerGetBusClockFrequency();
     if (clock->cpu <= 0 || clock->bus <= 0) return;
     if (clock->cpu >= 333 && clock->bus >= 166) return;
+    if (logged_unreachable) return;
+    /* PSPSDK: cpufreq <= pllfreq and busfreq*2 <= pllfreq, so 333/333/166 is the valid top setting. The
+     * individual cpu/bus setters cannot raise the clock above the current PLL (they fail with 0x800001FE
+     * while the PLL is at 222), so only this combined call can work. */
     rc = scePowerSetClockFrequency(333, 333, 166);
-    /* The call can report success while the clock stays put (seen in the
-     * PSPLink logs: 222/111 before and after). Read the clock back and, if it
-     * did not move, try the individual setters before giving up. */
-    if (rc == 0 && scePowerGetCpuClockFrequency() >= 330) {
-        clock->active = 1;
-        return;
-    }
-    {
-        int rc_cpu = scePowerSetCpuClockFrequency(333);
-        int rc_bus = scePowerSetBusClockFrequency(166);
-        if (scePowerGetCpuClockFrequency() > clock->cpu) {
+    for (int waited = 0; waited <= 100; waited += 10) {      /* let the change settle before judging it */
+        if (rc == 0 && scePowerGetCpuClockFrequency() >= 330) {
             clock->active = 1;
             return;
         }
-        if (!logged_unreachable) {
-            logged_unreachable = 1;
-            nh_diag("image decode: 333 MHz NOT reached (setClock=0x%08X cpu=0x%08X bus=0x%08X now=%d/%d). "
-                    "Check XMB Power Save setting / PSPLink; decode runs at the current clock.",
-                    (unsigned int)rc, (unsigned int)rc_cpu, (unsigned int)rc_bus,
-                    scePowerGetCpuClockFrequency(), scePowerGetBusClockFrequency());
-        }
+        sceKernelDelayThread(10000);
+    }
+    if (!logged_unreachable) {
+        logged_unreachable = 1;
+        nh_diag("image decode: 333 MHz NOT reached (scePowerSetClockFrequency(333,333,166) rc=0x%08X, "
+                "100 ms later cpu/bus = %d/%d MHz, before = %d/%d MHz); decode runs at the current clock.",
+                (unsigned int)rc, scePowerGetCpuClockFrequency(), scePowerGetBusClockFrequency(),
+                clock->cpu, clock->bus);
     }
 }
 
@@ -1379,6 +1375,13 @@ static int image_me_plan(const unsigned char *data, size_t len, int max_w, int m
     return 1;
 }
 
+int image_me_wanted(const unsigned char *data, size_t len, int max_w, int max_h) {
+    MeProbe probe;
+    int tw, th, opt;
+    if (!data || !len || !me_active()) return 0;
+    return image_me_plan(data, len, max_w, max_h, &probe, &tw, &th, &opt);
+}
+
 ImageAsync *image_async_begin(const unsigned char *data, size_t len, int max_w, int max_h) {
     MeProbe probe;
     int tw, th, opt;
@@ -1426,15 +1429,17 @@ int image_async_poll(ImageAsync *a, uint32_t **pixels, int *w, int *h) {
 }
 
 /* Synchronous use of the ME from image_load_memory(). Returns 1 = decoded,
- * 0 = not eligible for the ME (PNG, progressive JPEG, ...) or the ME is busy with another
- * job. A failed ME job never returns: me_host.c crashes the app (nh_fatal). */
+ * 0 = not eligible for the ME (PNG, progressive JPEG, ...). A failed ME job never returns:
+ * me_host.c crashes the app (nh_fatal). */
 static int image_try_me_sync(const unsigned char *data, size_t len, uint32_t **pixels, int *w, int *h,
                              int max_w, int max_h) {
     ImageAsync *a;
     int r;
-    if (!me_active() || me_busy()) return 0;
+    if (!image_me_wanted(data, len, max_w, max_h)) return 0;
+    /* Only the thumbnail batch keeps an ME job in flight, and it never decodes synchronously meanwhile. */
+    if (me_busy()) nh_fatal("ME: synchronous decode requested while another ME job is in flight");
     a = image_async_begin(data, len, max_w, max_h);
-    if (!a) return 0;
+    if (!a) nh_fatal("ME: could not start a decode job");
     image_report_activity("Decoding on Media Engine");
     while ((r = image_async_poll(a, pixels, w, h)) == 0) sceKernelDelayThread(1000);
     return r > 0 ? 1 : -1;
