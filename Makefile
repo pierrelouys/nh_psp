@@ -50,6 +50,15 @@ PSPSDK = $(shell psp-config --pspsdk-path)
 
 include $(PSPSDK)/lib/build.mak
 
+# Build date, time and timezone, printed as the first line of nhpsp.log. Regenerated on every make run
+# (only when the text changes), so diag.o is rebuilt and relinked with the current stamp.
+.PHONY: FORCE
+FORCE:
+src/build_stamp.h: FORCE
+	@printf '#define NH_BUILD_STAMP "%s"\n' "$$(date '+%Y-%m-%d %H:%M:%S %Z (UTC%z)')" > $@.tmp; \
+	if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+src/diag.o: src/build_stamp.h
+
 ifeq ($(ME_DECODE),1)
 # Builds the vendored Media Engine custom-core library into a private prefix (no write access to the
 # pspdev tree needed). Needs: pspdev toolchain (psp-prxgen, psp-fixup-imports, psp-build-exports), cmake, xxd.

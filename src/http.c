@@ -82,7 +82,7 @@ static void set_error(const char *s) {
 /* ---- per-connection resource instrumentation ---------------------------------
  * The PSP inet stack has no visible error when it runs out of something: connect()
  * just never completes. These counters, logged with the net pool statistics, show
- * which resource is draining before that happens (see NETPOOL lines in diag.log). */
+ * which resource is draining before that happens (see NETPOOL lines in nhpsp.log). */
 volatile unsigned g_net_sockets_made;   /* sockets libcurl created since the stack was (re)initialised */
 volatile int g_net_max_fd;              /* highest socket descriptor handed out since then */
 static int sockopt_cb(void *clientp, curl_socket_t fd, curlsocktype purpose) {
@@ -211,12 +211,54 @@ static int is_trust_miss(CURLcode rc, const char *err) {
 
 static void log_http_error(const char *url, CURLcode rc, long code, long os_errno,
                            const char *err, const char *primary_ip) {
-    FILE *fp = nh_log_fopen("errors.log","ab");
+    FILE *fp = nh_log_open();
     if (!fp) return;
     fprintf(fp, "\n=== HTTP ERROR ===\nURL: %s\nCURL: %d (%s)\nHTTP: %ld\nOSERRNO: %ld\nIP: %s\nERROR: %s\n",
             url ? url : "", (int)rc, curl_easy_strerror(rc), code, os_errno,
             primary_ip ? primary_ip : "", err && *err ? err : "(none)");
-    fclose(fp);
+    nh_log_done(fp);
+}
+
+/* curl's verbose output is kept in memory (the most recent request only) and written into the log only
+ * when that request fails, so the log does not fill with healthy-request chatter. */
+static char g_trace[6000];
+static size_t g_trace_len;
+
+static int trace_cb(CURL *h, curl_infotype type, char *data, size_t size, void *user) {
+    const char *pfx;
+    const size_t pl = 2;
+    size_t n = size;
+    (void)h; (void)user;
+    pfx = type == CURLINFO_TEXT ? "* " : type == CURLINFO_HEADER_IN ? "< " : type == CURLINFO_HEADER_OUT ? "> " : NULL;
+    if (!pfx) return 0;
+    if (n + pl >= sizeof(g_trace)) { data += n - (sizeof(g_trace) - pl - 1); n = sizeof(g_trace) - pl - 1; }
+    if (g_trace_len + pl + n >= sizeof(g_trace)) {          /* drop the oldest text */
+        size_t keep = sizeof(g_trace) - 1 - pl - n;
+        memmove(g_trace, g_trace + (g_trace_len - keep), keep);
+        g_trace_len = keep;
+    }
+    memcpy(g_trace + g_trace_len, pfx, pl); g_trace_len += pl;
+    memcpy(g_trace + g_trace_len, data, n); g_trace_len += n;
+    g_trace[g_trace_len] = 0;
+    return 0;
+}
+
+static void trace_begin(CURL *c) {
+    g_trace_len = 0;
+    g_trace[0] = 0;
+    if (!settings_logging()) return;
+    curl_easy_setopt(c, CURLOPT_DEBUGFUNCTION, trace_cb);
+    curl_easy_setopt(c, CURLOPT_VERBOSE, 1L);
+}
+
+static void trace_end(const char *what, const char *url, CURLcode rc) {
+    FILE *fp;
+    if (rc == CURLE_OK || rc == CURLE_ABORTED_BY_CALLBACK || !g_trace_len) return;
+    fp = nh_log_open();
+    if (!fp) return;
+    fprintf(fp, "\n=== CURL TRACE (%s, curl=%d) url=%s ===\n%s", what, (int)rc, url ? url : "", g_trace);
+    if (g_trace[g_trace_len - 1] != '\n') fputc('\n', fp);
+    nh_log_done(fp);
 }
 
 /* ---- Transfer progress -> status bar ---------------------------------------
@@ -267,7 +309,7 @@ int http_cancel_xferinfo_flag(void *cp, curl_off_t dt, curl_off_t dn, curl_off_t
 }
 
 /* Black-hole tracking: requests that never even completed the TCP handshake,
- * in a row, on the main-thread path. Logged so the next diag.log shows whether
+ * in a row, on the main-thread path. Logged so the next nhpsp.log shows whether
  * the stack is wedged (see docs/CANCEL-AND-NET-RECOVERY.md). */
 static int g_blackholes;
 
@@ -335,10 +377,10 @@ static int is_tls_error(CURLcode rc) {
            rc == CURLE_SSL_CIPHER || rc == CURLE_SSL_ISSUER_ERROR;
 }
 
-/* Writes a block to errors.log and a one-line summary (for the on-screen
+/* Writes a block to nhpsp.log and a one-line summary (for the on-screen
  * error) into `summary`. Must run before the handle is reused. */
 static void tls_report(CURL *c, const char *url, CURLcode rc, const char *errbuf,
-                       const char *trace_file, char *summary, size_t sn) {
+                       char *summary, size_t sn) {
     long vr = 0;
     curl_easy_getinfo(c, CURLINFO_SSL_VERIFYRESULT, &vr);
     char flags[200];
@@ -359,46 +401,22 @@ static void tls_report(CURL *c, const char *url, CURLcode rc, const char *errbuf
 
     snprintf(summary, sn, "cert check 0x%lX %s, PSP date %s", (unsigned long)vr, flags, clock_day);
 
-    FILE *fp = nh_log_fopen("errors.log","ab");
+    FILE *fp = nh_log_open();
     if (fp) {
         fprintf(fp, "\n=== TLS FAILURE ===\nURL: %s\nCURL: %d (%s)\nerrbuf: %s\n"
                     "mbedTLS verify flags: 0x%lX = %s%s\n"
                     "PSP clock (RTC): %s  [epoch %ld]  (raw libc time(): %ld)\n"
                     "cacert.pem: %ld bytes on disk, %lu embedded\n"
-                    "libcurl %s / %s\n"
-                    "verbose trace: %s\n",
+                    "libcurl %s / %s\n",
                 url ? url : "", (int)rc, curl_easy_strerror(rc), errbuf && *errbuf ? errbuf : "(empty)",
                 (unsigned long)vr, flags, vr ? "" : "  (backend may not populate this)",
                 clock_full, (long)now, (long)raw_now, ca_size, (unsigned long)nh_ca_bundle_len,
-                vi && vi->version ? vi->version : "?", vi && vi->ssl_version ? vi->ssl_version : "?",
-                trace_file ? trace_file : "(none)");
-        fclose(fp);
+                vi && vi->version ? vi->version : "?", vi && vi->ssl_version ? vi->ssl_version : "?");
+        nh_log_done(fp);
     }
 
-    /* curl's verbose output usually names the exact verify failure even when
-     * the error buffer is empty. Copy the relevant lines from the tail. */
-    if (trace_file) {
-        FILE *tf = fopen(nh_path(trace_file), "rb");
-        if (tf) {
-            char buf[6001];
-            fseek(tf, 0, SEEK_END);
-            long end = ftell(tf), start = end > 6000 ? end - 6000 : 0;
-            fseek(tf, start, SEEK_SET);
-            size_t got = fread(buf, 1, 6000, tf);
-            fclose(tf);
-            buf[got] = 0;
-            FILE *lf = nh_log_fopen("errors.log","ab");
-            if (lf) {
-                fputs("-- relevant curl trace lines --\n", lf);
-                for (char *line = strtok(buf, "\n"); line; line = strtok(NULL, "\n")) {
-                    if (strstr(line, "erify") || strstr(line, "ertificate") || strstr(line, "SSL") ||
-                        strstr(line, "TLS") || strstr(line, "mbed") || strstr(line, "issuer"))
-                        fprintf(lf, "  %s\n", line);
-                }
-                fclose(lf);
-            }
-        }
-    }
+    /* The verbose trace of the failed request (it names the exact verify failure even when the error
+     * buffer is empty) is written into the log by trace_end() right before this report. */
 
     /* Once per session: look at what the server actually presents, with
      * verification OFF, body discarded. Used only to log the chain; the
@@ -408,14 +426,14 @@ static void tls_report(CURL *c, const char *url, CURLcode rc, const char *errbuf
         probed = 1;
         HttpInfo pi;
         http_tls_probe(url, 0, &pi);
-        fp = nh_log_fopen("errors.log","ab");
+        fp = nh_log_open();
         if (fp) {
             fprintf(fp, "-- presented leaf cert (unverified probe, curl=%d) --\nSubject: %s\nIssuer: %s\nStart: %s\nExpire: %s\n",
                     (int)pi.curl_code, pi.cert_subject[0] ? pi.cert_subject : "(n/a)",
                     pi.cert_issuer[0] ? pi.cert_issuer : "(n/a)",
                     pi.cert_start[0] ? pi.cert_start : "(n/a)",
                     pi.cert_expire[0] ? pi.cert_expire : "(n/a)");
-            fclose(fp);
+            nh_log_done(fp);
         }
     }
 }
@@ -431,9 +449,6 @@ int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes,
     FileSink sink = { fp, 0, max_bytes };
     char errbuf[CURL_ERROR_SIZE];
     memset(errbuf, 0, sizeof(errbuf));
-
-    /* Keep a curl trace on the Memory Stick. It is invaluable on real PSP hardware. */
-    FILE *trace = nh_log_fopen("cache/curl-trace.log","ab");
 
     curl_easy_reset(g_curl);
     progress_begin(g_curl);
@@ -466,10 +481,7 @@ int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes,
     curl_easy_setopt(g_curl, CURLOPT_CAPATH, NULL);
     curl_easy_setopt(g_curl, CURLOPT_CAINFO, g_ca_path);
 
-    if (trace) {
-        curl_easy_setopt(g_curl, CURLOPT_VERBOSE, 1L);
-        curl_easy_setopt(g_curl, CURLOPT_STDERR, trace);
-    }
+    trace_begin(g_curl);
 
     CURLcode rc = curl_easy_perform(g_curl);
     if (psp_resolve) curl_slist_free_all(psp_resolve);
@@ -492,7 +504,7 @@ int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes,
         if (errbuf[0]) strncpy(info->error, errbuf, sizeof(info->error)-1);
     }
 
-    if (trace) fclose(trace);
+    trace_end("download to file", url, rc);
     fclose(fp);
 
     if (rc != CURLE_OK) {
@@ -500,7 +512,7 @@ int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes,
         char tls_sum[200];
         log_http_error(url, rc, code, os_errno, e, primary);
         if (is_tls_error(rc)) {
-            tls_report(g_curl, url, rc, errbuf, "cache/curl-trace.log", tls_sum, sizeof(tls_sum));
+            tls_report(g_curl, url, rc, errbuf, tls_sum, sizeof(tls_sum));
             e = tls_sum;
         }
         set_error(e);
@@ -553,7 +565,6 @@ int http_tls_probe(const char *url, int verify, HttpInfo *info) {
     if (!g_curl) { set_error("HTTP is not initialized"); return 0; }
     char errbuf[CURL_ERROR_SIZE];
     memset(errbuf, 0, sizeof(errbuf));
-    FILE *trace = nh_log_fopen("cache/tls-probe.log","ab");
 
     curl_easy_reset(g_curl);
     struct curl_slist *psp_resolve = add_psp_resolve(url, fallback_now() ? route_peek_ip(fallback_host(url)) : NULL);
@@ -576,10 +587,7 @@ int http_tls_probe(const char *url, int verify, HttpInfo *info) {
     curl_easy_setopt(g_curl, CURLOPT_CERTINFO, 1L);
     curl_easy_setopt(g_curl, CURLOPT_WRITEFUNCTION, discard_body);
     curl_easy_setopt(g_curl, CURLOPT_ERRORBUFFER, errbuf);
-    if (trace) {
-        curl_easy_setopt(g_curl, CURLOPT_VERBOSE, 1L);
-        curl_easy_setopt(g_curl, CURLOPT_STDERR, trace);
-    }
+    trace_begin(g_curl);
 
     CURLcode rc = curl_easy_perform(g_curl);
     if (psp_resolve) curl_slist_free_all(psp_resolve);
@@ -601,7 +609,7 @@ int http_tls_probe(const char *url, int verify, HttpInfo *info) {
         if (errbuf[0]) snprintf(info->error, sizeof(info->error), "%s", errbuf);
     }
     collect_cert_info(g_curl, info);
-    if (trace) fclose(trace);
+    trace_end("TLS probe", url, rc);
     if (rc != CURLE_OK) {
         if (errbuf[0]) set_error(errbuf); else set_error(curl_easy_strerror(rc));
         return 0;
@@ -653,13 +661,7 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
     curl_easy_setopt(g_curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
     curl_easy_setopt(g_curl, CURLOPT_CAPATH, NULL);
     curl_easy_setopt(g_curl, CURLOPT_CAINFO, route_ca_path(rt->full_trust));
-    /* Verbose trace of the most recent request only (overwritten each time),
-     * so a failure can be inspected without the log growing forever. */
-    FILE *trace = nh_log_fopen("cache/curl-last.log","wb");
-    if (trace) {
-        curl_easy_setopt(g_curl, CURLOPT_VERBOSE, 1L);
-        curl_easy_setopt(g_curl, CURLOPT_STDERR, trace);
-    }
+    trace_begin(g_curl);
 
     CURLcode rc = curl_easy_perform(g_curl);
     long new_conns = 0;
@@ -677,7 +679,7 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
     }
     g_last_rc = rc;
     snprintf(g_last_err, sizeof(g_last_err), "%s", errbuf);
-    if (trace) fclose(trace);
+    trace_end("download to memory", url, rc);
     long code = 0, os_errno = 0; char *primary = NULL; char *ctype = NULL; char *effective = NULL; long redirects = 0; double total_seconds=0.0;
     curl_easy_getinfo(g_curl, CURLINFO_TOTAL_TIME, &total_seconds);
     curl_easy_getinfo(g_curl, CURLINFO_CONTENT_TYPE, &ctype);
@@ -720,9 +722,9 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
     if (psp_resolve) curl_slist_free_all(psp_resolve);
     if (status) *status = code;
     {
-        FILE *fp=nh_log_fopen("errors.log","ab");
+        FILE *fp=nh_log_open();
         if(fp){fprintf(fp,"TRACE: HTTP url=%s curl=%d http=%ld bytes=%lu ip=%s content-type=%s effective=%s redirects=%ld error=%s\n",
-            url?url:"",(int)rc,code,(unsigned long)sink.bytes,primary?primary:"",ctype?ctype:"",effective?effective:"",redirects,errbuf[0]?errbuf:"none");fclose(fp);}
+            url?url:"",(int)rc,code,(unsigned long)sink.bytes,primary?primary:"",ctype?ctype:"",effective?effective:"",redirects,errbuf[0]?errbuf:"none");nh_log_done(fp);}
     }
     if (rc != CURLE_OK) {
         const char *e = rc == CURLE_ABORTED_BY_CALLBACK ? "Cancelled" : errbuf[0] ? errbuf : curl_easy_strerror(rc);
@@ -733,7 +735,7 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
         }
         log_http_error(url, rc, code, os_errno, e, primary);
         if (is_tls_error(rc)) {
-            tls_report(g_curl, url, rc, errbuf, "cache/curl-last.log", tls_sum, sizeof(tls_sum));
+            tls_report(g_curl, url, rc, errbuf, tls_sum, sizeof(tls_sum));
             e = tls_sum;
         }
         set_error(e);

@@ -98,7 +98,7 @@ int net_connect_profile(int id) {
     return 0;
 }
 
-/* Logged on every black-holed request, so diag.log shows what the PSP itself
+/* Logged on every black-holed request, so nhpsp.log shows what the PSP itself
  * believed at that moment (association, lease, gateway). */
 void net_log_state(const char *why) {
     int st = -1, r;
@@ -115,7 +115,7 @@ void net_log_state(const char *why) {
 
 /* Reconnecting Wi-Fi only cycles the access-point association (apctl). It never
  * touched the PSP's inet stack, so any socket/pool state wedged in there
- * survived every "Reconnect Wi-Fi" (the run in psplink/diag.log: association
+ * survived every "Reconnect Wi-Fi" (the run in psplink/nhpsp.log: association
  * and IP fine, every TCP connect to every host still times out). Tear the
  * whole stack down and bring it back up. Main thread only, and only while no
  * download worker is running (all callers are after the workers are joined). */

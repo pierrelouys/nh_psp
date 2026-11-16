@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Build NHPSP as an unencrypted PRX and run it through PSPLink: usbhostfs_pc
 # serves dist/psplink as host0:/ and pspsh issues `ldstart host0:/nhpsp.prx`.
-# The app writes cacert.pem, errors.log and cache/ next to the PRX (src/paths.c).
+# The app writes cacert.pem, nhpsp.log and cache/ next to the PRX (src/paths.c).
 #
-#   tools/psplink/run.sh               build, stage, launch, follow errors.log
+#   tools/psplink/run.sh               build, stage, launch, follow nhpsp.log
 #   tools/psplink/run.sh --build-only  build and stage only
 #   PSPLINK_PORT=10000  JOBS=N  USBHOSTFS_SUDO=auto|0|1  (environment overrides; JOBS defaults to nproc)
 set -euo pipefail
@@ -14,7 +14,7 @@ APP="nhpsp"
 MODE="${1:---push}"
 PORT="${PSPLINK_PORT:-10000}"
 HOST_DIR="$ROOT/dist/psplink"
-APP_LOG="$HOST_DIR/errors.log"
+APP_LOG="$HOST_DIR/nhpsp.log"
 
 say() { printf '\033[1;34m[psplink]\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31m[error]\033[0m %s\n' "$*" >&2; exit 1; }
@@ -92,10 +92,9 @@ command -v timeout >/dev/null 2>&1 || die "timeout command not found."
 if is_wsl; then ensure_wsl_psp_attached; fi
 
 HOSTFS_LOG="$HOST_DIR/usbhostfs.log"
-# host0:/ maps directly to HOST_DIR. Pre-create the log so tail can follow it
-# immediately; the app appends to it, so follow only what this launch adds.
-touch "$APP_LOG"
-LOG_START_LINE=$(( $(wc -l < "$APP_LOG") + 1 ))
+# host0:/ maps directly to HOST_DIR. The app rewrites its single log (nhpsp.log) at every start, so
+# empty it now and follow it from line 1.
+: > "$APP_LOG"
 # usbhostfs_pc has to open the PSP's USB node read/write. sudo is asked for only when that is not already
 # possible: the node is user-accessible (udev rule from install-udev-rule.sh), or such a rule is installed.
 # USBHOSTFS_SUDO=1 forces sudo, USBHOSTFS_SUDO=0 never uses it.
@@ -165,9 +164,9 @@ if grep -qiE '(^|[^a-z])(error|fail(ed)?)([^a-z]|$)' <<<"$LOAD_OUTPUT"; then
 fi
 
 say "App launched. It needs the PSP's Wi-Fi profile 1, as when run from the Memory Stick."
-say "Logs on the PC: $APP_LOG and $HOST_DIR/cache/ (PSP paths: host0:/errors.log, host0:/cache/)"
-say "Following errors.log below."
-tail -n "+$LOG_START_LINE" -F "$APP_LOG" &
+say "Log on the PC: $APP_LOG (PSP path: host0:/nhpsp.log)"
+say "Following nhpsp.log below."
+tail -n +1 -F "$APP_LOG" &
 LOG_TAIL_PID=$!
 say "Leave this terminal open to keep hostfs available. Press HOME on the PSP, then Ctrl-C here."
 say "For a live PSPLink prompt in another terminal: pspsh -p $PORT"

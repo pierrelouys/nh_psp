@@ -1429,15 +1429,21 @@ int image_async_poll(ImageAsync *a, uint32_t **pixels, int *w, int *h) {
 }
 
 /* Synchronous use of the ME from image_load_memory(). Returns 1 = decoded,
- * 0 = not eligible for the ME (PNG, progressive JPEG, ...). A failed ME job never returns:
- * me_host.c crashes the app (nh_fatal). */
+ * 0 = not for the ME: a format it cannot decode (PNG, progressive JPEG, ...) or the ME is busy with
+ * another job (the caller then uses the CPU). A failed ME job never returns: me_host.c crashes the
+ * app (nh_fatal). */
 static int image_try_me_sync(const unsigned char *data, size_t len, uint32_t **pixels, int *w, int *h,
                              int max_w, int max_h) {
     ImageAsync *a;
     int r;
     if (!image_me_wanted(data, len, max_w, max_h)) return 0;
-    /* Only the thumbnail batch keeps an ME job in flight, and it never decodes synchronously meanwhile. */
-    if (me_busy()) nh_fatal("ME: synchronous decode requested while another ME job is in flight");
+    if (me_busy()) {
+        /* Another job (the thumbnail batch keeps at most one in flight) owns the ME right now: use the CPU
+         * for this image. This is only for contention. A job that was started and failed never reaches
+         * here: me_host.c crashes the app on any ME failure. */
+        nh_diag("ME busy with another job; decoding this image on the CPU");
+        return 0;
+    }
     a = image_async_begin(data, len, max_w, max_h);
     if (!a) nh_fatal("ME: could not start a decode job");
     image_report_activity("Decoding on Media Engine");

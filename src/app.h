@@ -58,7 +58,7 @@ typedef struct {
 
 /* paths.c: data directory is the folder the app was launched from (from argv[0]). */
 void nh_paths_init(const char *argv0);
-const char *nh_path(const char *rel);   /* "errors.log" -> full path; 4-slot ring buffer */
+const char *nh_path(const char *rel);   /* "nhpsp.log" -> full path; 4-slot ring buffer */
 void nh_make_dirs(void);
 
 int ui_init(void);
@@ -83,6 +83,7 @@ int ui_text_input(const char *title, char *buf, size_t cap);
 /* Scrollable list; returns the chosen index, or -1 on Triangle. */
 int ui_pick_list(const char *title, const char *hint, const char *const *labels, int count);
 int ui_pick_list_at(const char *title, const char *hint, const char *const *labels, int count, int start);
+int ui_pick_list_adjust(const char *title, const char *hint, const char *const *labels, int count, int start, int *dir);
 void ui_wait_buttons_released(void);
 int ui_poll(void);
 void ui_read_input(uint32_t *pressed, uint32_t *held, int *analog_x, int *analog_y);
@@ -174,7 +175,7 @@ int  http_cancel_poll(void);      /* MAIN THREAD ONLY: reads the pad; 1 = cancel
 int  http_cancelled(void);        /* flag only, any thread */
 int  http_cancel_xferinfo_main(void *cp, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un);
 int  http_cancel_xferinfo_flag(void *cp, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un); /* worker-safe */
-void net_log_state(const char *why);      /* apctl state / IP / gateway into diag.log */
+void net_log_state(const char *why);      /* apctl state / IP / gateway into nhpsp.log */
 int  net_full_reset(void);                /* tear down and re-init the whole PSP inet stack */
 void route_reset_session(void);           /* forget per-session reachability after a stack reset */
 const char *nh_last_error(void);
@@ -240,13 +241,14 @@ const char *settings_default_ip(int i);
 int settings_valid_ip(const char *s);
 int settings_set_ip(int i, const char *ip);
 void settings_reset_ips(void);
-FILE *nh_log_fopen(const char *rel, const char *mode);   /* errors.log remains enabled; other logs obey setting */
+FILE *nh_log_open(void);                    /* the single log (nhpsp.log), shared handle: never fclose() it */
+#define nh_log_done(fp) ((void)fflush(fp))  /* ... end a write with this instead */
 int fav_toggle_confirm(int id);
 
-/* diag.c: timeline log (diag.log). nh_ms() is ms since app start. */
+/* diag.c: timeline log (nhpsp.log). nh_ms() is ms since app start. */
 unsigned int nh_ms(void);
 void nh_diag(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-/* Unrecoverable error: written to diag.log (even with Logging off), then the app is crashed with a
+/* Unrecoverable error: written to nhpsp.log (even with Logging off), then the app is crashed with a
  * break exception so it cannot go unnoticed. Every Media Engine failure ends here; there is no fallback. */
 void nh_fatal(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
 void nh_diag_mem(const char *tag);

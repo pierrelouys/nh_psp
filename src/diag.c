@@ -1,9 +1,11 @@
-/* Timeline diagnostics: <data dir>/diag.log, rewritten each run.
- * One line per event, stamped with ms since app start, so slow loads can be
- * attributed to DNS / connect / TLS / first byte / transfer / decode.
- * Controlled by the Logging setting. Written line-by-line and flushed, so it
- * survives a crash or a hang. */
+/* The one log file: <data dir>/nhpsp.log, rewritten each run. Its first line is the build date, time and
+ * timezone. Everything the app records goes here: the timeline (one line per event, stamped with ms since
+ * app start, so slow loads can be attributed to DNS / connect / TLS / first byte / transfer / decode),
+ * error blocks, allocation-profile stages, curl traces of failed requests and TLS probe results.
+ * Timeline and profile lines obey the Logging setting; error blocks are always written. Written
+ * line-by-line and flushed, so it survives a crash or a hang. */
 #include "app.h"
+#include "build_stamp.h"
 #include <stdarg.h>
 #include <time.h>
 #include <psppower.h>
@@ -15,13 +17,16 @@ unsigned int nh_ms(void) {
     return (unsigned int)((sceKernelGetSystemTimeWide() - g_t0) / 1000);
 }
 
+/* Shared append handle to the single log. Callers must not fclose() it: finish a write with
+ * nh_log_done(). Only the main thread logs (worker threads stay silent). */
+FILE *nh_log_open(void) {
+    if (!g_fp) g_fp = fopen(nh_path("nhpsp.log"), "ab");
+    return g_fp;
+}
+
 static void vdiag(const char *fmt, va_list ap) {
-    if (!settings_logging()) {
-        if (g_fp) { fclose(g_fp); g_fp = NULL; }
-        return;
-    }
-    if (!g_fp) g_fp = fopen(nh_path("diag.log"), "ab");
-    if (!g_fp) return;
+    if (!settings_logging()) return;
+    if (!nh_log_open()) return;
     fprintf(g_fp, "[%8u ms] ", nh_ms());
     vfprintf(g_fp, fmt, ap);
     fputc('\n', g_fp);
@@ -37,9 +42,7 @@ void nh_diag(const char *fmt, ...) {
 
 void nh_fatal(const char *fmt, ...) {
     va_list ap;
-    FILE *fp;
-    if (g_fp) { fclose(g_fp); g_fp = NULL; }
-    fp = fopen(nh_path("diag.log"), "ab");      /* always, whatever the Logging setting says */
+    FILE *fp = nh_log_open();                   /* always, whatever the Logging setting says */
     if (fp) {
         fprintf(fp, "[%8u ms] FATAL: ", nh_ms());
         va_start(ap, fmt);
@@ -47,7 +50,6 @@ void nh_fatal(const char *fmt, ...) {
         va_end(ap);
         fputc('\n', fp);
         fflush(fp);
-        fclose(fp);
     }
     for (;;) __builtin_trap();                  /* MIPS `break`: exception / crash screen / PSPLink register dump */
 }
@@ -63,9 +65,12 @@ void nh_diag_mem(const char *tag) {
 void nh_diag_begin(void) {
     g_t0 = sceKernelGetSystemTimeWide();
     if (g_fp) { fclose(g_fp); g_fp = NULL; }
-    if (settings_logging()) {            /* new run, new file */
-        FILE *fp = fopen(nh_path("diag.log"), "wb");
-        if (fp) fclose(fp);
+    {                                    /* new run, new file */
+        FILE *fp = fopen(nh_path("nhpsp.log"), "wb");
+        if (fp) {
+            fprintf(fp, "=== NHPSP build %s ===\n", NH_BUILD_STAMP);   /* before any other output */
+            fclose(fp);
+        }
     }
     time_t now = time(NULL);
     struct tm *tmv = gmtime(&now);

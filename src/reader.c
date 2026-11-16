@@ -313,8 +313,8 @@ static void draw_gallery_detail(int id,const GalleryInfo *info,const uint32_t *c
 
 static int reader_retry_choice(const char *what,int gallery,int page){
     char msg[320];
-    if(page>=0)snprintf(msg,sizeof(msg),"%s\nGallery %d, page %d\n\n%s\n\nDetails: errors.log",what,gallery,page+1,nh_last_error());
-    else snprintf(msg,sizeof(msg),"%s\nGallery %d\n\n%s\n\nDetails: errors.log",what,gallery,nh_last_error());
+    if(page>=0)snprintf(msg,sizeof(msg),"%s\nGallery %d, page %d\n\n%s\n\nDetails: nhpsp.log",what,gallery,page+1,nh_last_error());
+    else snprintf(msg,sizeof(msg),"%s\nGallery %d\n\n%s\n\nDetails: nhpsp.log",what,gallery,nh_last_error());
     return net_request_failure_choice(msg);
 }
 
@@ -459,7 +459,7 @@ int reader_run(const Gallery *g){
                             }
                             page_cache_put(info.media_id,page,pix,iw,ih);
                             nh_log_page_step(&info,page,"full-ui-reject","decoded full image was not larger than thumbnail");
-                            ui_message("Full image", "Full-size image was decoded but was not larger than the thumbnail.\n\nSee errors.log for the full trace.");
+                            ui_message("Full image", "Full-size image was decoded but was not larger than the thumbnail.\n\nSee nhpsp.log for the full trace.");
                             ui_wait_buttons_released();
                         }
                     } else {
@@ -469,7 +469,7 @@ int reader_run(const Gallery *g){
                         }
                         page_cache_put(info.media_id,page,pix,iw,ih);
                         nh_log_page_step(&info,page,"full-ui-failure","full-size open pipeline failed after cache reclaim; preview restored when possible");
-                        ui_message("Full image", "Full-size image could not be displayed.\n\nThe oldest cached pages and active preview were released to retry. See errors.log for the complete trace.");
+                        ui_message("Full image", "Full-size image could not be displayed.\n\nThe oldest cached pages and active preview were released to retry. See nhpsp.log for the complete trace.");
                         ui_wait_buttons_released();
                     }
                 }

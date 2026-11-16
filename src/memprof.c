@@ -79,12 +79,11 @@ void *__wrap_realloc(void *p,size_t n) {
     }
     return (void*)(h+1);
 }
-static unsigned int memprof_ms(void){return (unsigned int)(sceKernelGetSystemTimeWide()/1000ULL)-g_started;}
-static int memprof_open_log(const char *mode, const char *header) {
-    g_log = fopen(nh_path("memprofile.log"), mode);
+static int memprof_open_log(const char *header) {
+    g_log = nh_log_open();          /* the shared single log: never closed here */
     if (!g_log) return 0;
     if (header) {
-        fprintf(g_log, "%s\n", header);
+        fprintf(g_log, "[%8u ms] MEMPROF %s\n", nh_ms(), header);
         fflush(g_log);
     }
     g_started=(unsigned int)(sceKernelGetSystemTimeWide()/1000ULL);
@@ -94,7 +93,7 @@ static int memprof_open_log(const char *mode, const char *header) {
 static void memprof_sync_logging(void) {
     if (!settings_logging()) {
         g_active=0;
-        if (g_log) { fclose(g_log); g_log=NULL; }
+        g_log=NULL;
         return;
     }
     if (!g_log) {
@@ -104,18 +103,17 @@ static void memprof_sync_logging(void) {
         g_live=g_peak=g_total_alloc=g_total_freed=0;
         g_allocs=g_frees=g_reallocs=0;
         g_writing=1;
-        memprof_open_log("ab", "NHPSP allocation profile resumed; earlier allocations while Logging was OFF are not included.");
+        memprof_open_log("NHPSP allocation profile resumed; earlier allocations while Logging was OFF are not included.");
         g_writing=0;
     }
 }
 void memprof_begin(void) {
     g_active=0;g_writing=1;
-    if(g_log)fclose(g_log);
     g_log=NULL;
     g_live=g_peak=g_total_alloc=g_total_freed=0;g_allocs=g_frees=g_reallocs=0;
     g_started=(unsigned int)(sceKernelGetSystemTimeWide()/1000ULL);
     if (settings_logging()) {
-        memprof_open_log("wb", "NHPSP allocation profile v1; tracks wrapped malloc/calloc/realloc allocations.");
+        memprof_open_log("NHPSP allocation profile v1; tracks wrapped malloc/calloc/realloc allocations.");
     }
     g_writing=0;
     if(g_log)memprof_mark("main-entry");
@@ -127,8 +125,8 @@ void memprof_mark(const char *stage) {
     g_writing=1;
     live=g_live;peak=g_peak;total=g_total_alloc;freed=g_total_freed;
     allocs=g_allocs;frees=g_frees;reallocs=g_reallocs;
-    fprintf(g_log,"[%8u ms] STAGE %-30s live=%llu peak=%llu allocated=%llu freed=%llu allocs=%lu frees=%lu reallocs=%lu\n",
-      memprof_ms(),stage?stage:"(unnamed)",live,peak,total,freed,allocs,frees,reallocs);
+    fprintf(g_log,"[%8u ms] MEMPROF STAGE %-30s live=%llu peak=%llu allocated=%llu freed=%llu allocs=%lu frees=%lu reallocs=%lu\n",
+      nh_ms(),stage?stage:"(unnamed)",live,peak,total,freed,allocs,frees,reallocs);
     fflush(g_log);g_writing=0;
 }
-void memprof_end(void){if(settings_logging()&&g_log)memprof_mark("shutdown");g_active=0;if(g_log){fclose(g_log);g_log=NULL;}}
+void memprof_end(void){if(settings_logging()&&g_log)memprof_mark("shutdown");g_active=0;g_log=NULL;}

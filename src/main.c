@@ -120,7 +120,7 @@ static int run_gallery_browser(const char *title, int mode){
         int next_count=mode==1?nh_fetch_popular(next,MAX_GALLERIES):nh_fetch_latest(page,next,MAX_GALLERIES);
         if(next_count<=0){
             char err[300];
-            snprintf(err,sizeof(err),"%s failed.\n%s\n\nDetails: %s",title,nh_last_error(),nh_path("errors.log"));
+            snprintf(err,sizeof(err),"%s failed.\n%s\n\nDetails: %s",title,nh_last_error(),nh_path("nhpsp.log"));
             if(!net_request_failure_choice(err)){nh_free_galleries(galleries,count);return 0;}
             continue;
         }
@@ -163,7 +163,7 @@ static int run_search_browser(const char *query){
             int n=nh_fetch_search(query,api_page,results,NH_SEARCH_MAX,&np,&pp,&tot);
             if(n<0){
                 char err[300];
-                snprintf(err,sizeof(err),"Search failed.\n%s\n\nDetails: %s",nh_last_error(),nh_path("errors.log"));
+                snprintf(err,sizeof(err),"Search failed.\n%s\n\nDetails: %s",nh_last_error(),nh_path("nhpsp.log"));
                 if(!net_request_failure_choice(err)){nh_free_galleries(shown,shown_count);return 0;}
                 continue;
             }
@@ -247,7 +247,7 @@ static int run_favorites_browser(void){
             for(;;){
                 ui_message("NHPSP",m);
                 if(nh_fetch_favorite(fav_id,&shown[i]))break;
-                char err[300];snprintf(err,sizeof(err),"Could not load favorite gallery %d.\n%s\n\nDetails: %s",fav_id,nh_last_error(),nh_path("errors.log"));
+                char err[300];snprintf(err,sizeof(err),"Could not load favorite gallery %d.\n%s\n\nDetails: %s",fav_id,nh_last_error(),nh_path("nhpsp.log"));
                 int action=net_request_failure_choice(err);
                 if(action==0){nh_free_galleries(shown,shown_count);return 0;}
             }
@@ -326,14 +326,16 @@ static void run_settings(void){
         for(int i=0;i<3;i++)snprintf(labels[6+i],sizeof(labels[0]),"%s IP: %s",settings_host(i),settings_ip(i));
         snprintf(labels[9],sizeof(labels[9]),"Reset IPs to defaults");
         for(int i=0;i<10;i++)ptrs[i]=labels[i];
-        sel=ui_pick_list_at("SETTINGS",SYM_CROSS " Change   Up/Down Move   " SYM_TRIANGLE " Back",ptrs,10,sel);
+        int dir=0;
+        sel=ui_pick_list_adjust("SETTINGS","Left/Right " SYM_CROSS " Change   Up/Down Move   " SYM_TRIANGLE " Back",ptrs,10,sel,&dir);
         if(sel<0)return;
+        if(dir!=0&&sel>=6)continue;      /* IP rows and Reset need Cross: Left/Right must not edit them */
         if(sel==0)settings_set_force_fallback(!settings_force_fallback());
         else if(sel==1)settings_set_logging(!settings_logging());
         else if(sel==2)settings_set_show_free_memory(!settings_show_free_memory());
         else if(sel==3)settings_set_tate_mode(!settings_tate_mode());
         else if(sel==4)settings_set_load_thumbnails(!settings_load_thumbnails());
-        else if(sel==5)settings_set_search_input((settings_search_input()+1)%2);
+        else if(sel==5)settings_set_search_input(settings_search_input()==1?0:1);
         else if(sel>=6&&sel<=8){
             int h=sel-6;char ip[16];snprintf(ip,sizeof(ip),"%s",settings_ip(h));
             char title[48];snprintf(title,sizeof(title),"IP: %s",settings_host(h));
@@ -362,9 +364,9 @@ static int normal_app(void) {
 
 int main(int argc, char **argv) {
     nh_paths_init(argc > 0 ? argv[0] : NULL);
+    nh_diag_begin();            /* creates nhpsp.log (build stamp first); memprof logs into it */
     memprof_begin();
     memprof_mark("paths-initialized");
-    nh_diag_begin();
     memprof_mark("diagnostics-started");
     /* The ME is reset and taken over here, before the GU, Wi-Fi and the worker
      * threads exist (that is where every sample of the library initialises it). */

@@ -8,17 +8,17 @@ extern int json_parse_search_meta(const char *, int *, int *, int *);
 static void seterr(const char *s){snprintf(g_err,sizeof(g_err),"%s",s?s:"unknown error");}
 static void append_context(const char *kind,int gallery,int page,const char *url){
     nh_diag("CONTEXT failure kind=%s gallery=%d page=%d url=%s",kind?kind:"",gallery,page,url?url:"");
-    FILE *fp=nh_log_fopen("errors.log","ab"); if(!fp)return;
-    fprintf(fp,"CONTEXT: %s gallery=%d page=%d url=%s\n",kind?kind:"",gallery,page,url?url:""); fclose(fp);
+    FILE *fp=nh_log_open(); if(!fp)return;
+    fprintf(fp,"CONTEXT: %s gallery=%d page=%d url=%s\n",kind?kind:"",gallery,page,url?url:""); nh_log_done(fp);
 }
 
 void nh_log_page_step(const GalleryInfo *info, int page, const char *stage, const char *detail) {
     nh_diag("STEP gallery=%d page=%d stage=%s detail=%s",info?info->media_id:0,page+1,stage?stage:"",detail?detail:"");
-    FILE *fp=nh_log_fopen("errors.log","ab"); if(!fp)return;
+    FILE *fp=nh_log_open(); if(!fp)return;
     const char *ext=(info && page>=0 && page<info->num_pages) ? info->page_exts[page] : "";
     fprintf(fp,"TRACE: gallery=%d page=%d ext=%s stage=%s detail=%s\n",
             info?info->media_id:0,page+1,ext?ext:"",stage?stage:"",detail?detail:"");
-    fclose(fp);
+    nh_log_done(fp);
 }
 
 void nh_free_galleries(Gallery *g,int count){
@@ -30,7 +30,7 @@ void nh_free_galleries(Gallery *g,int count){
 
 static void append_page_log(const GalleryInfo *info, int page, const char *stage, const char *detail) {
     nh_diag("PAGE-ERROR gallery=%d page=%d stage=%s detail=%s",info?info->media_id:0,page+1,stage?stage:"",detail?detail:"");
-    FILE *fp=nh_log_fopen("errors.log","ab");
+    FILE *fp=nh_log_open();
     if(!fp)return;
     const char *ext=(info && page>=0 && page<info->num_pages) ? info->page_exts[page] : "";
     char url[256]; url[0]=0;
@@ -43,7 +43,7 @@ static void append_page_log(const GalleryInfo *info, int page, const char *stage
     }
     fprintf(fp,"\n=== IMAGE ERROR ===\nGALLERY: %d\nPAGE: %d\nEXTENSION: %s\nURL: %s\nSTAGE: %s\nDETAIL: %s\n",
             info?info->media_id:0,page+1,ext?ext:"",url,stage?stage:"",detail?detail:"");
-    fclose(fp);
+    nh_log_done(fp);
 }
 
 void nh_log_page_error(const GalleryInfo *info, int page, const char *stage, const char *detail) {

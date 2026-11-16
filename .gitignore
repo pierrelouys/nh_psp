@@ -16,3 +16,4 @@ dist/
 
 # per-device user query history
 search_history.txt
+src/build_stamp.h

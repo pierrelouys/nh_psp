@@ -1038,6 +1038,11 @@ int ui_text_input(const char *title,char *buf,size_t cap){
 
 int ui_pick_list(const char *title,const char *hint,const char *const *labels,int count){return ui_pick_list_at(title,hint,labels,count,0);}
 int ui_pick_list_at(const char *title,const char *hint,const char *const *labels,int count,int start){
+    return ui_pick_list_adjust(title,hint,labels,count,start,NULL);
+}
+/* Like ui_pick_list_at(), but LEFT/RIGHT also return the highlighted row, with *dir set to -1 / +1
+ * (Cross returns it with *dir = 0). dir == NULL ignores LEFT/RIGHT. */
+int ui_pick_list_adjust(const char *title,const char *hint,const char *const *labels,int count,int start,int *dir){
     enum{ROW_H=14,TOP=32,VISIBLE=14};
     int sel=(start>=0&&start<count)?start:0,first=0;
     ui_wait_buttons_released();
@@ -1063,7 +1068,9 @@ int ui_pick_list_at(const char *title,const char *hint,const char *const *labels
         if(p&PSP_CTRL_TRIANGLE)return -1;
         if(p&PSP_CTRL_UP){if(--sel<0)sel=count-1;}
         else if(p&PSP_CTRL_DOWN){if(++sel>=count)sel=0;}
-        else if(p&PSP_CTRL_CROSS)return sel;
+        else if(dir&&(p&PSP_CTRL_LEFT)){*dir=-1;return sel;}
+        else if(dir&&(p&PSP_CTRL_RIGHT)){*dir=1;return sel;}
+        else if(p&PSP_CTRL_CROSS){if(dir)*dir=0;return sel;}
     }
 }
 

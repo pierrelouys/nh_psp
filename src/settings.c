@@ -100,9 +100,3 @@ void settings_reset_ips(void) {
     save();
 }
 
-/* Keep the dedicated error log available even when optional diagnostics are off. */
-FILE *nh_log_fopen(const char *rel, const char *mode) {
-    if (!rel) return NULL;
-    if (strcmp(rel, "errors.log") != 0 && !settings_logging()) return NULL;
-    return fopen(nh_path(rel), mode);
-}

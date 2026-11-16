@@ -105,8 +105,9 @@ static int test_nh_tls_cert(void) {
     show_cert_probe("IMAGE CDN", "https://i.nhentai.net/", 1, &cv, cvok);
     show_cert_probe("IMAGE CDN", "https://i.nhentai.net/", 0, &cb, cbok);
 
-    FILE *fp = settings_logging() ? fopen(nh_path("cache/tls-probe-summary.txt"), "wb") : NULL;
+    FILE *fp = settings_logging() ? nh_log_open() : NULL;
     if (fp) {
+        fputs("\n=== TLS PROBE SUMMARY ===\n", fp);
         fprintf(fp, "NHENTAI VERIFY ON\nIP=%s\nSUBJECT=%s\nISSUER=%s\nSTART=%s\nEXPIRES=%s\nVERIFY=%s\nCURL=%d HTTP=%ld ERROR=%s\n\n",
                 v.primary_ip, v.cert_subject, v.cert_issuer, v.cert_start, v.cert_expire, v.cert_verify, (int)v.curl_code, v.http_status, v.error);
         fprintf(fp, "NHENTAI VERIFY OFF\nIP=%s\nSUBJECT=%s\nISSUER=%s\nSTART=%s\nEXPIRES=%s\nVERIFY=%s\nCURL=%d HTTP=%ld ERROR=%s\n\n",
@@ -115,9 +116,9 @@ static int test_nh_tls_cert(void) {
                 cv.primary_ip, cv.cert_subject, cv.cert_issuer, cv.cert_start, cv.cert_expire, cv.cert_verify, (int)cv.curl_code, cv.http_status, cv.error);
         fprintf(fp, "IMAGE CDN VERIFY OFF\nIP=%s\nSUBJECT=%s\nISSUER=%s\nSTART=%s\nEXPIRES=%s\nVERIFY=%s\nCURL=%d HTTP=%ld ERROR=%s\n",
                 cb.primary_ip, cb.cert_subject, cb.cert_issuer, cb.cert_start, cb.cert_expire, cb.cert_verify, (int)cb.curl_code, cb.http_status, cb.error);
-        fclose(fp);
+        nh_log_done(fp);
     }
-    ui_message("nH TLS CERT", "DONE.\n\nRead: cache/tls-probe-summary.txt in the app folder\n\nIf VERIFY OFF reaches HTTP and VERIFY ON gives BADCERT_EXPIRED, we have isolated certificate validation as the blocker.\n\nTriangle = back");
+    ui_message("nH TLS CERT", "DONE.\n\nRead: the TLS PROBE SUMMARY block in nhpsp.log in the app folder\n\nIf VERIFY OFF reaches HTTP and VERIFY ON gives BADCERT_EXPIRED, we have isolated certificate validation as the blocker.\n\nTriangle = back");
     ui_wait_exit();
     return vok && bok && cvok && cbok;
 }
