@@ -19,6 +19,7 @@
 typedef struct {
     int width, height;     /* full-size image */
     int ncomp;             /* 1 or 3 */
+    int hs[3], vs[3];      /* sampling factors per component (from the frame header) */
 } JpegInfo;
 
 typedef struct {
@@ -35,7 +36,11 @@ typedef struct {
 int jpegf_info(const uint8_t *data, size_t len, JpegInfo *info);
 /* Largest denom in {1,2,4,8} whose reduced size is still >= tw x th. */
 int jpegf_pick_denom(int w, int h, int tw, int th);
+/* Exact decoder arena need for this file (info must come from jpegf_info()). */
 size_t jpegf_arena_bytes(const JpegInfo *info, int denom);
+/* Stored size and exact source extent of component i's plane after decoding at 1/denom; identical to
+ * what jpegf_decode() reports in JpegPlanes, so callers can size buffers before decoding. */
+void jpegf_plane_extent(const JpegInfo *info, int denom, int i, int *cw, int *ch, float *ex, float *ey);
 /* Returns 1 on success; err_out gets a string literal on failure. */
 int jpegf_decode(const uint8_t *data, size_t len, int denom, JpegPlanes *out,
                  void *arena, size_t arena_size, const char **err_out);

@@ -18,6 +18,8 @@
 typedef struct {
     int kind;          /* MECODEC_* */
     int w, h;          /* source size */
+    int ncomp;         /* JPEG: components */
+    int hs[3], vs[3];  /* JPEG: sampling factors, so the arena can be sized exactly */
 } MeProbe;
 
 typedef struct {

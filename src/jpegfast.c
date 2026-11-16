@@ -96,6 +96,10 @@ int jpegf_info(const uint8_t *data, size_t len, JpegInfo *info) {
             info->height = (s[1] << 8) | s[2];
             info->width = (s[3] << 8) | s[4];
             info->ncomp = nc;
+            for (i = 0; i < 3; ++i) {
+                info->hs[i] = i < nc ? (s[7 + 3 * i] >> 4) : 0;
+                info->vs[i] = i < nc ? (s[7 + 3 * i] & 15) : 0;
+            }
             return info->width > 0 && info->height > 0;
         }
         if (marker >= 0xC2 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC)
@@ -216,10 +220,43 @@ static int parse_headers(Hdr *H, const uint8_t *data, size_t len, const char **e
     return 0;
 }
 
+/* Shared by jpegf_decode() (real header) and jpegf_plane_extent() (jpegf_info() data) so the two can
+ * never disagree about a plane's size. */
+static void plane_extent(int width, int height, int h, int v, int hmax, int vmax, int denom,
+                         int *cw, int *ch, float *ex, float *ey) {
+    *cw = (int)(((long long)width * h + (long long)hmax * denom - 1) / ((long long)hmax * denom));
+    *ex = (float)width * (float)h / ((float)hmax * (float)denom);
+    *ey = (float)height * (float)v / ((float)vmax * (float)denom);
+    *ch = (int)(((long long)height * v + (long long)vmax * denom - 1) / ((long long)vmax * denom));
+}
+
+static void info_max_sampling(const JpegInfo *info, int *hmax, int *vmax) {
+    int i;
+    *hmax = 1; *vmax = 1;
+    for (i = 0; i < info->ncomp; ++i) {
+        if (info->hs[i] > *hmax) *hmax = info->hs[i];
+        if (info->vs[i] > *vmax) *vmax = info->vs[i];
+    }
+}
+
+void jpegf_plane_extent(const JpegInfo *info, int denom, int i, int *cw, int *ch, float *ex, float *ey) {
+    int hmax, vmax;
+    info_max_sampling(info, &hmax, &vmax);
+    plane_extent(info->width, info->height, info->hs[i], info->vs[i], hmax, vmax, denom, cw, ch, ex, ey);
+}
+
 size_t jpegf_arena_bytes(const JpegInfo *info, int denom) {
-    /* planes use blocks padded to 16-pixel MCUs of up to 4x4 blocks: bound with 32 px of padding */
-    size_t bs = (size_t)(8 / denom), pw = (((size_t)info->width + 31) / 8 + 1) * bs, ph = (((size_t)info->height + 31) / 8 + 1) * bs;
-    return sizeof(Hdr) + 64 + (size_t)info->ncomp * (pw * ph + 64) + 512;
+    /* exactly what jpegf_decode() allocates: the header plus one plane per component, each made of
+     * mcux*h x mcuy*v blocks of (8/denom)^2 samples; every bump allocation rounds up to 16 bytes */
+    size_t bs = (size_t)(8 / denom), total = sizeof(Hdr) + 64 + 512;
+    size_t mcux, mcuy;
+    int hmax, vmax, i;
+    info_max_sampling(info, &hmax, &vmax);
+    mcux = ((size_t)info->width + 8U * (size_t)hmax - 1U) / (8U * (size_t)hmax);
+    mcuy = ((size_t)info->height + 8U * (size_t)vmax - 1U) / (8U * (size_t)vmax);
+    for (i = 0; i < info->ncomp; ++i)
+        total += mcux * (size_t)info->hs[i] * bs * mcuy * (size_t)info->vs[i] * bs + 64U;
+    return total;
 }
 
 /* ---------------------------------------------------------- bit reading */
@@ -469,10 +506,8 @@ done:
     for (i = 0; i < H->ncomp; ++i) {
         out->plane[i] = planes[i];
         out->stride[i] = stride[i];
-        out->cw[i] = (int)(((long long)H->width * H->comp[i].h + (long long)H->hmax * denom - 1) / ((long long)H->hmax * denom));
-        out->ex[i] = (float)H->width * (float)H->comp[i].h / ((float)H->hmax * (float)denom);
-        out->ey[i] = (float)H->height * (float)H->comp[i].v / ((float)H->vmax * (float)denom);
-        out->ch[i] = (int)(((long long)H->height * H->comp[i].v + (long long)H->vmax * denom - 1) / ((long long)H->vmax * denom));
+        plane_extent(H->width, H->height, H->comp[i].h, H->comp[i].v, H->hmax, H->vmax, denom,
+                     &out->cw[i], &out->ch[i], &out->ex[i], &out->ey[i]);
     }
     return 1;
 }
