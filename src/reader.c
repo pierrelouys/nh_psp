@@ -273,14 +273,32 @@ static int load_decoded_page_full(const GalleryInfo *info,int page,uint32_t **pi
     nh_log_page_step(info,page,"full-decode-start","calling image_load_memory");
     ui_loading_note("Decoding full image - can take a few seconds");
 
-    int ok=image_load_memory(data,len,pix,w,h,0,0);
+    /* Out-of-memory ladder. The compressed bytes stay resident throughout; nothing is redownloaded.
+     *  1. evict cached pages (then the active preview) and retry at full size;
+     *  2. only when nothing is left to evict, retry the same decoder with a smaller output,
+     *     stepping the linear size down by ~0.7 each time to 1/8. */
+    static const int scale_permille[]={1000,700,500,350,250,180,125};
+    int scale_idx=0;
+    int ok=image_load_memory_scaled(data,len,pix,w,h,1000);
     while(!ok && image_error_is_oom() &&
           page_cache_reclaim_for_oom(info,page,"full-decode-oom-reclaim",active_thumb)){
-        /* Keep compressed bytes resident; do not redownload for each retry. */
-        ok=image_load_memory(data,len,pix,w,h,0,0);
+        ok=image_load_memory_scaled(data,len,pix,w,h,1000);
+    }
+    while(!ok && image_error_is_oom() &&
+          scale_idx+1<(int)(sizeof(scale_permille)/sizeof(scale_permille[0]))){
+        scale_idx++;
+        snprintf(d,sizeof(d),"nothing left to evict; retrying at %d.%d%% linear size (%s)",
+                 scale_permille[scale_idx]/10,scale_permille[scale_idx]%10,image_last_error());
+        nh_log_page_step(info,page,"full-decode-oom-downscale",d);
+        ui_loading_note("Low memory - loading at reduced size");
+        ok=image_load_memory_scaled(data,len,pix,w,h,scale_permille[scale_idx]);
     }
     if(ok){
-        snprintf(d,sizeof(d),"decoder=success width=%d height=%d",*w,*h);
+        if(scale_idx>0)
+            snprintf(d,sizeof(d),"decoder=success width=%d height=%d (reduced to %d.%d%% linear because of low memory)",
+                     *w,*h,scale_permille[scale_idx]/10,scale_permille[scale_idx]%10);
+        else
+            snprintf(d,sizeof(d),"decoder=success width=%d height=%d",*w,*h);
         nh_log_page_step(info,page,"full-decode-success",d);
     }else{
         snprintf(d,sizeof(d),"decoder=failure reason=%s; remaining cache=%lu bytes",

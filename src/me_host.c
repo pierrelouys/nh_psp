@@ -1,4 +1,5 @@
 #include "me_host.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -171,6 +172,9 @@ static void *guarded_alloc(size_t size, void **raw_out, size_t *off_out) {
     return (void *)start;
 }
 
+static char g_begin_oom[160];
+const char *me_begin_oom_text(void) { return g_begin_oom[0] ? g_begin_oom : NULL; }
+
 MeTicket *me_job_begin(const MeProbe *probe, const unsigned char *data, size_t len,
                        int tw, int th, int opt) {
     MeTicket *t;
@@ -179,16 +183,26 @@ MeTicket *me_job_begin(const MeProbe *probe, const unsigned char *data, size_t l
     size_t arena_off, out_off;
     volatile MeJobDesc *j;
 
+    g_begin_oom[0] = 0;
     if (!me_active() || g_inflight || !probe || tw <= 0 || th <= 0) return NULL;
     arena_bytes = mecodec_arena_bytes(probe, tw, th, opt);
     out_bytes = (size_t)tw * (size_t)th * 4u;
     t = (MeTicket *)calloc(1, sizeof(*t));
-    if (!t) nh_fatal("ME: out of memory for a job ticket");
+    if (!t) {
+        snprintf(g_begin_oom, sizeof(g_begin_oom), "ME out of memory: job ticket allocation failed");
+        return NULL;
+    }
     out = guarded_alloc(out_bytes, &t->out_raw, &out_off);
     arena = out ? guarded_alloc(arena_bytes, &t->arena_raw, &arena_off) : NULL;
-    if (!out || !arena)
-        nh_fatal("ME: out of memory for job buffers (arena %lu + output %lu bytes)",
+    if (!out || !arena) {
+        /* Recoverable: give back what was obtained; the caller frees memory or asks for less. */
+        free(t->out_raw);
+        free(t);
+        snprintf(g_begin_oom, sizeof(g_begin_oom),
+                 "ME out of memory: job buffers (arena %lu + output %lu bytes)",
                  (unsigned long)arena_bytes, (unsigned long)out_bytes);
+        return NULL;
+    }
     t->out_off = out_off;
     t->out_bytes = out_bytes;
 
@@ -264,6 +278,7 @@ int me_job_poll(MeTicket *t, uint32_t **pixels, const char **err) {
 int me_start(void) { return 0; }
 int me_active(void) { return 0; }
 int me_busy(void) { return 0; }
+const char *me_begin_oom_text(void) { return NULL; }
 void me_shutdown(void) {}
 unsigned int me_last_job_ms(void) { return 0; }
 MeTicket *me_job_begin(const MeProbe *probe, const unsigned char *data, size_t len, int tw, int th, int opt) {

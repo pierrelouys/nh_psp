@@ -37,6 +37,9 @@ is byte-identical to the CPU path.
   that reports failure;
 * start-up: PPSSPP/emulator is not special-cased; `meLibDefaultInit()` failure (OFW, read-only `kcall.prx`
   location, unknown ME table) or an ME worker that does not answer is fatal (`nh_fatal`).
+  A job that cannot get its buffers is **not** fatal: `me_job_begin()` returns NULL with
+  `me_begin_oom_text()` set, `image_last_error()` reads "ME out of memory: ...", and the load fails with no CPU
+  fallback. See `OOM-RECOVERY.md`.
 
 ## Where it is used
 
@@ -95,3 +98,13 @@ produced here. Look for `ME: worker running` and `ME job ok in ...ms
 (.. ms/Mpx, cpu est .. ms/Mpx)` in `diag.log`; if the ME turns out slower than
 the CPU, the policy above stops using it for synchronous decodes and keeps it
 only for the parallel thumbnail slot.
+
+## JPEG chroma upsampling (`mecodec.c`, `run_jpeg`)
+
+A 4:2:0 / 4:2:2 JPEG decoded at 1:1 used to send both chroma planes through the general Lanczos scaler, which
+cost more than the decode itself (a 1138x1700 page took ~4.6 s on the ME). When luma needs no resize and a chroma
+plane is exactly 2x smaller in width and/or height, `run_jpeg` now upsamples with libjpeg's 3:1 triangle filter,
+row by row straight into the RGB conversion (8 x output-width bytes of row buffers; no full-size chroma planes).
+`mecodec_arena_bytes` mirrors this condition, so the arena shrinks accordingly. Host check against libjpeg-turbo:
+4:2:2 bit-exact, 4:2:0 within 2 levels (the Lanczos path was off by up to 48 at colour edges); host decode time
+for the 4:2:0 page 66 ms -> 31 ms. Downscaled outputs, other ratios and 4:4:4/grayscale are unchanged.

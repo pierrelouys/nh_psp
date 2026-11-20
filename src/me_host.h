@@ -23,10 +23,14 @@ int me_busy(void);              /* a job is in flight */
 void me_shutdown(void);
 
 /* Start a decode on the ME. `data` must stay valid until me_job_poll() returns
- * non-zero. Returns NULL when the ME is unavailable, busy or memory is short
- * (the caller then decodes on the CPU). */
+ * non-zero. Returns NULL when the ME is unavailable or busy, or when memory is
+ * short; for the last case me_begin_oom_text() describes it (recoverable: the
+ * caller frees memory or asks for a smaller output; there is no CPU fallback). */
 MeTicket *me_job_begin(const MeProbe *probe, const unsigned char *data, size_t len,
                        int tw, int th, int opt);
+/* After me_job_begin() returned NULL: an "out of memory ..." description when memory was the
+ * reason, else NULL. */
+const char *me_begin_oom_text(void);
 /* 0 = still running, 1 = done (*pixels is malloc'd, caller frees), -1 = failed
  * (*err describes it; the ticket is released either way). */
 int me_job_poll(MeTicket *t, uint32_t **pixels, const char **err);

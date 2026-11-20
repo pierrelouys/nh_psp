@@ -363,7 +363,7 @@ void nh_load_thumbs(Gallery *out,int count){
                                         out[i].id, active - finished);
                                 continue;
                             }
-                            nh_diag("THUMB PIPE gallery=%d CPU decode (format the ME cannot decode), %d other downloads active",
+                            nh_diag("THUMB PIPE gallery=%d no async ME job (format the ME cannot decode, or ME out of memory), %d other downloads active",
                                     out[i].id, active - finished);
                             ok=image_load_memory(job->data,job->len,
                                                  &out[i].thumb_pixels,&out[i].thumb_w,

@@ -40,8 +40,11 @@ typedef struct {
     ImageAxis x_axis, y_axis;
 } ImageSink;
 
-#define IMAGE_MAX_PIXELS 2400000UL
-#define IMAGE_MAX_DIMENSION 4096
+/* There is no pixel-count limit: a page of any size is attempted, and running out of memory is a
+ * recoverable error (see reader.c: evict cache, then retry with a smaller output). These are format
+ * sanity bounds only: JPEG stores 16-bit dimensions, the WebP bitstream 14-bit ones. */
+#define IMAGE_MAX_DIMENSION 65535
+#define IMAGE_MAX_WEBP_DIMENSION 16383
 #define IMAGE_FILTER_ONE 16384
 #define IMAGE_FILTER_RING 8
 
@@ -111,9 +114,7 @@ static int image_jpeg_420_info(const unsigned char *data, size_t len,
             /* Sampling factors, not component labels, identify the 4:2:0
              * Y/Cb/Cr layout; JPEG component IDs are not fixed by the format. */
             if (sof[7] != 0x22 || sof[10] != 0x11 || sof[13] != 0x11) return 0;
-            if (w <= 0 || h <= 0 ||
-                (unsigned long long)w * (unsigned long long)h > IMAGE_MAX_PIXELS)
-                return 0;
+            if (w <= 0 || h <= 0) return 0;
             if (width) *width = w;
             if (height) *height = h;
             return 1;
@@ -179,12 +180,6 @@ static void image_target_size(int source_w, int source_h, int max_w, int max_h,
             h = max_h;
             w = (int)(((long long)source_w * h + source_h / 2) / source_h);
         }
-        if (w < 1) w = 1;
-        if (h < 1) h = 1;
-    }
-    while ((unsigned long long)w * (unsigned long long)h > IMAGE_MAX_PIXELS) {
-        w = (w + 1) / 2;
-        h = (h + 1) / 2;
         if (w < 1) w = 1;
         if (h < 1) h = 1;
     }
@@ -677,23 +672,18 @@ static int load_jpeg_mem(const unsigned char *data, size_t len,
     c->out_color_space = JCS_RGB;
     c->scale_num = 1;
     c->scale_denom = 1;
-    /* Decode at up to roughly 4x the requested size before area filtering.
-     * Avoids enlarging libjpeg's coarse 1/8 IDCT thumbnail. */
-    while (c->scale_denom < 8) {
-        int next_denom = (int)c->scale_denom * 2;
-        unsigned int next_w = c->image_width / (unsigned int)next_denom;
-        unsigned int next_h = c->image_height / (unsigned int)next_denom;
-        int too_large = (unsigned long long)next_w * next_h > IMAGE_MAX_PIXELS;
-        int too_detailed = max_w > 0 && max_h > 0 &&
-                           (next_w > (unsigned int)(max_w * 4) ||
-                            next_h > (unsigned int)(max_h * 4));
-        c->scale_denom = next_denom;
-        if (!too_large && !too_detailed) break;
+    /* Decode at up to roughly 4x the requested size before area filtering (libjpeg's IDCT scaling
+     * halves the decode work and memory per step). Avoids enlarging libjpeg's coarse 1/8 thumbnail.
+     * With no size requested (max 0x0) the image is decoded at full size: scale_denom stays 1. */
+    if (max_w > 0 && max_h > 0) {
+        while (c->scale_denom < 8 &&
+               (c->image_width / c->scale_denom > (unsigned int)max_w * 4U ||
+                c->image_height / c->scale_denom > (unsigned int)max_h * 4U))
+            c->scale_denom *= 2;
     }
     jpeg_start_decompress(c);
-    if (c->output_width == 0 || c->output_height == 0 ||
-        (unsigned long long)c->output_width * c->output_height > IMAGE_MAX_PIXELS) {
-        image_set_error("JPEG dimensions exceed decode limit");
+    if (c->output_width == 0 || c->output_height == 0) {
+        image_set_error("JPEG has no pixels");
         jpeg_abort_decompress(c);
         jpeg_destroy_decompress(c);
         free(c);
@@ -809,7 +799,7 @@ static int load_png_mem(const unsigned char *data, size_t len,
         free(sink);
         return 0;
     }
-    if (w == 0 || h == 0 || (unsigned long long)w * h > 16000000ULL) {
+    if (w == 0 || h == 0 || w > IMAGE_MAX_DIMENSION || h > IMAGE_MAX_DIMENSION) {
         image_set_error("PNG source dimensions rejected: %lux%lu", (unsigned long)w, (unsigned long)h);
         png_destroy_read_struct(&png, &info, NULL);
         free(sink);
@@ -1068,7 +1058,7 @@ static int load_webp_fast(const unsigned char *data, size_t len,
     if (!vp8f_webp_info(data, len, &info)) return -1;
     if (info.has_alpha || info.animated || info.lossless || !info.vp8) return -1;
     if (info.width <= 0 || info.height <= 0 ||
-        (unsigned long long)info.width * (unsigned long long)info.height > IMAGE_MAX_PIXELS) {
+        info.width > IMAGE_MAX_WEBP_DIMENSION || info.height > IMAGE_MAX_WEBP_DIMENSION) {
         image_set_error("WebP dimensions rejected: %dx%d", info.width, info.height);
         return 0;
     }
@@ -1161,7 +1151,7 @@ static int load_webp_mem(const unsigned char *data, size_t len,
         image_set_error("WebP is lossless and this decoder path rejects lossless input");
         return 0;
     }
-    if (w <= 0 || h <= 0 || (unsigned long long)w * h > IMAGE_MAX_PIXELS) {
+    if (w <= 0 || h <= 0 || w > IMAGE_MAX_WEBP_DIMENSION || h > IMAGE_MAX_WEBP_DIMENSION) {
         image_set_error("WebP dimensions rejected: %dx%d", w, h);
         return 0;
     }
@@ -1308,8 +1298,10 @@ static int read_file(const char *path, unsigned char **data, size_t *len) {
  * resized and colour-converted completely on the ME. image_async_begin() lets
  * a caller keep the CPU busy with another image meanwhile; plain
  * image_load_memory() also uses the ME (and waits politely) when measurements
- * say it is not slower than the CPU. Any ME failure is reported and the CPU
- * decoder runs instead - never a silent drop.
+ * say it is not slower than the CPU. An image the ME can decode is never
+ * handed to the CPU. If the ME job cannot get its buffers the load fails with
+ * an "out of memory" error (image_last_error()), which the reader recovers from
+ * by evicting cache and then asking for a smaller output.
  * ---------------------------------------------------------------------- */
 struct ImageAsync {
     MeTicket *ticket;
@@ -1321,7 +1313,10 @@ struct ImageAsync {
 static int image_me_plan(const unsigned char *data, size_t len, int max_w, int max_h,
                          MeProbe *probe, int *tw, int *th, int *opt) {
     if (!mecodec_probe(data, len, probe)) return 0;
-    if ((unsigned long long)probe->w * (unsigned long long)probe->h > IMAGE_MAX_PIXELS) return 0;
+    if (probe->w < 1 || probe->h < 1) return 0;
+    if (probe->kind == MECODEC_WEBP && (probe->w > IMAGE_MAX_WEBP_DIMENSION || probe->h > IMAGE_MAX_WEBP_DIMENSION))
+        return 0;
+    if (probe->w > IMAGE_MAX_DIMENSION || probe->h > IMAGE_MAX_DIMENSION) return 0;
     image_target_size(probe->w, probe->h, max_w, max_h, tw, th);
     if (probe->kind == MECODEC_WEBP) {
         int thumbnail = (max_w > 0 && max_h > 0 && max_w <= 96 && max_h <= 96);
@@ -1348,7 +1343,11 @@ ImageAsync *image_async_begin(const unsigned char *data, size_t len, int max_w, 
     if (!me_active() || me_busy()) return NULL;
     if (!image_me_plan(data, len, max_w, max_h, &probe, &tw, &th, &opt)) return NULL;
     t = me_job_begin(&probe, data, len, tw, th, opt);
-    if (!t) return NULL;
+    if (!t) {
+        const char *oom = me_begin_oom_text();
+        if (oom) image_set_error("%s", oom);   /* recoverable: the caller frees memory or asks for less */
+        return NULL;
+    }
     a = (ImageAsync *)malloc(sizeof(*a));
     if (!a) {
         /* cannot track the job: wait it out so its buffers are released */
@@ -1356,6 +1355,7 @@ ImageAsync *image_async_begin(const unsigned char *data, size_t len, int max_w, 
         const char *e = NULL;
         while (me_job_poll(t, &px, &e) == 0) sceKernelDelayThread(1000);
         free(px);
+        image_set_error("ME out of memory: job tracking record allocation failed");
         return NULL;
     }
     a->ticket = t;
@@ -1387,8 +1387,9 @@ int image_async_poll(ImageAsync *a, uint32_t **pixels, int *w, int *h) {
 
 /* Synchronous use of the ME from image_load_memory(). Returns 1 = decoded,
  * 0 = not for the ME: a format it cannot decode (PNG, progressive JPEG, ...) or the ME is busy with
- * another job (the caller then uses the CPU). A failed ME job never returns: me_host.c crashes the
- * app (nh_fatal). */
+ * another job (the caller then uses the CPU), -1 = the ME could not get memory for the job (error
+ * set, recoverable; there is no CPU fallback for an image the ME can decode). A job that was started
+ * and then fails on the ME still crashes the app (nh_fatal in me_host.c). */
 static int image_try_me_sync(const unsigned char *data, size_t len, uint32_t **pixels, int *w, int *h,
                              int max_w, int max_h) {
     ImageAsync *a;
@@ -1402,7 +1403,10 @@ static int image_try_me_sync(const unsigned char *data, size_t len, uint32_t **p
         return 0;
     }
     a = image_async_begin(data, len, max_w, max_h);
-    if (!a) nh_fatal("ME: could not start a decode job");
+    if (!a) {
+        if (me_begin_oom_text() || strstr(image_last_error(), "out of memory")) return -1;
+        nh_fatal("ME: could not start a decode job");
+    }
     image_report_activity("Decoding on Media Engine");
     while ((r = image_async_poll(a, pixels, w, h)) == 0) sceKernelDelayThread(1000);
     return r > 0 ? 1 : -1;
@@ -1488,6 +1492,63 @@ static int image_load_memory_impl(const unsigned char *data, size_t len,
     }
     image_set_error("unknown image signature");
     return 0;
+}
+
+/* Source dimensions of any format this app decodes, from the header alone. */
+int image_source_size(const unsigned char *data, size_t len, int *w, int *h) {
+    int sw = 0, sh = 0;
+    if (!data || len < 12) return 0;
+    if (data[0] == 0xFF && data[1] == 0xD8) {
+        size_t pos = 2;
+        while (pos + 4 <= len) {
+            unsigned int marker;
+            size_t seg;
+            while (pos < len && data[pos] != 0xFF) ++pos;
+            while (pos < len && data[pos] == 0xFF) ++pos;
+            if (pos >= len) return 0;
+            marker = data[pos++];
+            if (marker == 0xD9 || marker == 0xDA) return 0;
+            if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
+            if (pos + 2 > len) return 0;
+            seg = ((size_t)data[pos] << 8) | data[pos + 1];
+            if (seg < 2 || seg > len - pos) return 0;
+            if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) {
+                if (seg < 8) return 0;
+                sh = (data[pos + 3] << 8) | data[pos + 4];
+                sw = (data[pos + 5] << 8) | data[pos + 6];
+                break;
+            }
+            pos += seg;
+        }
+    } else if (len >= 24 && !png_sig_cmp((png_const_bytep)data, 0, 8)) {
+        unsigned long pw = ((unsigned long)data[16] << 24) | ((unsigned long)data[17] << 16) |
+                           ((unsigned long)data[18] << 8) | data[19];
+        unsigned long ph = ((unsigned long)data[20] << 24) | ((unsigned long)data[21] << 16) |
+                           ((unsigned long)data[22] << 8) | data[23];
+        if (pw > IMAGE_MAX_DIMENSION || ph > IMAGE_MAX_DIMENSION) return 0;
+        sw = (int)pw; sh = (int)ph;
+    } else if (memcmp(data, "RIFF", 4) == 0 && memcmp(data + 8, "WEBP", 4) == 0) {
+        int lossless = 0, alpha = 0;
+        if (!twp_get_info_from_memory((void *)data, (int)len, &sw, &sh, &lossless, &alpha)) return 0;
+    }
+    if (sw <= 0 || sh <= 0) return 0;
+    if (w) *w = sw;
+    if (h) *h = sh;
+    return 1;
+}
+
+/* Decode at `scale_permille`/1000 of the source's linear size (1000 = full size). Used by the reader's
+ * out-of-memory ladder; the same decoder as a full-size load runs, only its output is smaller. */
+int image_load_memory_scaled(const unsigned char *data, size_t len,
+                             uint32_t **pixels, int *w, int *h, int scale_permille) {
+    int sw = 0, sh = 0, mw = 0, mh = 0;
+    if (scale_permille < 1000 && image_source_size(data, len, &sw, &sh)) {
+        mw = (int)(((long long)sw * scale_permille + 500) / 1000);
+        mh = (int)(((long long)sh * scale_permille + 500) / 1000);
+        if (mw < 1) mw = 1;
+        if (mh < 1) mh = 1;
+    }
+    return image_load_memory(data, len, pixels, w, h, mw, mh);
 }
 
 int image_load_memory(const unsigned char *data, size_t len,

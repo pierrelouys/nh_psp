@@ -288,6 +288,7 @@ int http_cancel_poll(void) {            /* main thread only */
     unsigned int now;
     SceCtrlLatch l;
     if (g_cancel) return 1;
+    if (!g_running) { g_cancel = 1; return 1; }   /* HOME > Exit Game: abort the transfer; the next input poll exits */
     now = (unsigned int)(sceKernelGetSystemTimeLow() / 1000u);
     if (g_cancel_poll_ms && now - g_cancel_poll_ms < 20u) return 0;
     g_cancel_poll_ms = now;

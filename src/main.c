@@ -8,9 +8,48 @@ PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER);
 
 volatile int g_running = 1;
 
+/* HOME > Exit Game. The main thread notices g_running == 0 at its next input poll (ui_poll,
+ * ui_read_input and the other input loops call NH_EXIT_IF_REQUESTED) and runs nh_exit_app().
+ * Some places never poll input for a while: a page decode, a download, the Media Engine wait loop,
+ * the system keyboard. This callback thread is the watchdog for those: it gives the main thread
+ * EXIT_GRACE_MS to exit by itself, then exits the game directly. It never does so while a Media
+ * Engine job is in flight, because the ME would keep writing into memory the system takes back. */
+#define EXIT_GRACE_MS 3000
+#define EXIT_ME_WAIT_MS 10000
+static volatile int g_exit_started;
+
+void nh_exit_app(void) {
+    unsigned int waited = 0;
+    if (g_exit_started) for (;;) sceKernelDelayThread(100000);   /* the other thread is already exiting */
+    g_exit_started = 1;
+    nh_diag("EXIT requested (HOME > Exit Game): shutting down");
+    while (me_busy() && waited < 4000u) { sceKernelDelayThread(10000); waited += 10; }
+    net_stop();
+    image_shutdown();
+    ui_shutdown();
+    memprof_end();
+    sceKernelExitGame();
+    for (;;) sceKernelDelayThread(100000);
+}
+
 static int exit_cb(int arg1, int arg2, void *common) {
+    unsigned int waited = 0;
     (void)arg1; (void)arg2; (void)common;
     g_running = 0;
+    /* 1. let the main thread exit cleanly (it ends in sceKernelExitGame(), so this never returns then) */
+    while (waited < EXIT_GRACE_MS || (g_exit_started && waited < 2u * EXIT_GRACE_MS)) {
+        sceKernelDelayThread(20000);
+        waited += 20;
+    }
+    /* 2. the main thread is stuck in something that does not poll input: force the exit, but only
+     *    once the Media Engine is idle */
+    while (me_busy() && waited < EXIT_GRACE_MS + EXIT_ME_WAIT_MS) {
+        sceKernelDelayThread(20000);
+        waited += 20;
+    }
+    nh_diag("EXIT forced by the HOME callback after %ums (main thread did not exit; ME %s)",
+            waited, me_busy() ? "still busy" : "idle");
+    sceKernelExitGame();
     return 0;
 }
 

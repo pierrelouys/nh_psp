@@ -111,10 +111,16 @@ int image_load_memory(const unsigned char *data, size_t len, uint32_t **pixels, 
  * stay valid until image_async_poll() returns non-zero. poll: 0 pending,
  * 1 ok (pixels malloc'd), -1 failed (image_last_error()). */
 int me_start(void);   /* Media Engine decode offload; 1 = running (see me_host.h) */
+int me_busy(void);    /* a Media Engine job is in flight */
 typedef struct ImageAsync ImageAsync;
 /* 1 when the Media Engine decodes this image (lossy WebP / baseline JPEG within the pixel limit). Such an
  * image is never decoded on the CPU: the caller waits for the ME. 0 means a format the ME has no decoder
  * for (PNG, progressive JPEG, ...), which the CPU decoders handle. */
+/* Header-only source dimensions (JPEG, PNG, WebP). 1 = known. */
+int image_source_size(const unsigned char *data, size_t len, int *w, int *h);
+/* Same decoder as a full-size load, output at scale_permille/1000 of the source's linear size. */
+int image_load_memory_scaled(const unsigned char *data, size_t len, uint32_t **pixels, int *w, int *h,
+                             int scale_permille);
 int image_me_wanted(const unsigned char *data, size_t len, int max_w, int max_h);
 ImageAsync *image_async_begin(const unsigned char *data, size_t len, int max_w, int max_h);
 int image_async_poll(ImageAsync *a, uint32_t **pixels, int *w, int *h);
@@ -206,6 +212,11 @@ void net_stop(void);
 int net_signal_percent(void);                          /* 0-100, or -1 if unknown; cached ~1 s */
 const char *net_last_error(void);
 extern volatile int g_running;                         /* main.c: cleared by the HOME exit callback */
+/* main.c: clean shutdown + sceKernelExitGame(), run on the main thread. Every input poll calls this
+ * when g_running is clear (HOME > Exit Game); the exit callback forces the exit itself if the main
+ * thread is stuck somewhere that does not poll input (a decode, a download). */
+void nh_exit_app(void) __attribute__((noreturn));
+#define NH_EXIT_IF_REQUESTED() do { if (!g_running) nh_exit_app(); } while (0)
 
 /* favorites.c: local list of gallery ids (favorites.txt next to the app). */
 int fav_has(int id);

@@ -699,8 +699,8 @@ void ui_loading_note(const char *text){
     LoadInfo li={text,-1,-1,-1,-1};
     ui_loading_tick(&li);
 }
-void ui_wait_buttons_released(void){SceCtrlData pad;for(;;){sceCtrlReadBufferPositive(&pad,1);if(pad.Buttons==0)break;sceKernelDelayThread(30000);}g_last_buttons=0;sceKernelDelayThread(120000);}
-int ui_error_choice(const char *message){ui_message("NHPSP",message);ui_wait_buttons_released();for(;;){SceCtrlData pad;sceCtrlReadBufferPositive(&pad,1);uint32_t b=pad.Buttons,pressed=b&~g_last_buttons;g_last_buttons=b;if(pressed&PSP_CTRL_CROSS){sceKernelDelayThread(120000);return PSP_CTRL_CROSS;}if(pressed&PSP_CTRL_TRIANGLE){sceKernelDelayThread(120000);return PSP_CTRL_TRIANGLE;}sceKernelDelayThread(30000);}}
+void ui_wait_buttons_released(void){SceCtrlData pad;for(;;){NH_EXIT_IF_REQUESTED();sceCtrlReadBufferPositive(&pad,1);if(pad.Buttons==0)break;sceKernelDelayThread(30000);}g_last_buttons=0;sceKernelDelayThread(120000);}
+int ui_error_choice(const char *message){ui_message("NHPSP",message);ui_wait_buttons_released();for(;;){SceCtrlData pad;NH_EXIT_IF_REQUESTED();sceCtrlReadBufferPositive(&pad,1);uint32_t b=pad.Buttons,pressed=b&~g_last_buttons;g_last_buttons=b;if(pressed&PSP_CTRL_CROSS){sceKernelDelayThread(120000);return PSP_CTRL_CROSS;}if(pressed&PSP_CTRL_TRIANGLE){sceKernelDelayThread(120000);return PSP_CTRL_TRIANGLE;}sceKernelDelayThread(30000);}}
 
 /* Small modal shown only for network request failures. Keep retry and reconnect
  * distinct: a live AP association does not guarantee the TCP route survived. */
@@ -872,8 +872,8 @@ static int ui_text_input_danzeff(const char *title,char *buf,size_t cap){
     if(len>=cap){len=cap-1;buf[len]=0;}
     cursor=len;
     ui_wait_buttons_released();
-    while(g_running){
-        SceCtrlData pad;memset(&pad,0,sizeof(pad));sceCtrlReadBufferPositive(&pad,1);
+    for(;;){
+        SceCtrlData pad;memset(&pad,0,sizeof(pad));NH_EXIT_IF_REQUESTED();sceCtrlReadBufferPositive(&pad,1);
         int buttons=pad.Buttons,pressed=buttons&~previous;previous=buttons;
         int nx=pad.Lx<85?0:pad.Lx>170?2:1,ny=pad.Ly<85?0:pad.Ly>170?2:1;
         sx=nx;sy=ny;
@@ -1023,6 +1023,7 @@ void ui_home(const Gallery *g,int count,int selected,int page,const char *title)
 
 int ui_poll(void){
     SceCtrlData pad;
+    NH_EXIT_IF_REQUESTED();
     sceCtrlReadBufferPositive(&pad,1);
     free_memory_refresh_if_due();
     sceCtrlReadBufferPositive(&pad,1);
@@ -1032,6 +1033,7 @@ int ui_poll(void){
 }
 void ui_read_input(uint32_t *pressed,uint32_t *held,int *analog_x,int *analog_y){
     SceCtrlData pad;
+    NH_EXIT_IF_REQUESTED();
     sceCtrlReadBufferPositive(&pad,1);
     free_memory_refresh_if_due();
     sceCtrlReadBufferPositive(&pad,1);
@@ -1042,7 +1044,7 @@ void ui_read_input(uint32_t *pressed,uint32_t *held,int *analog_x,int *analog_y)
     if(analog_y)*analog_y=(int)pad.Ly-128;
     g_last_buttons=now;
 }
-void ui_wait_exit(void){ui_wait_buttons_released();for(;;){SceCtrlData pad;sceCtrlReadBufferPositive(&pad,1);free_memory_refresh_if_due();if(pad.Buttons&PSP_CTRL_TRIANGLE){sceKernelDelayThread(120000);return;}sceKernelDelayThread(30000);}}
+void ui_wait_exit(void){ui_wait_buttons_released();for(;;){SceCtrlData pad;NH_EXIT_IF_REQUESTED();sceCtrlReadBufferPositive(&pad,1);free_memory_refresh_if_due();if(pad.Buttons&PSP_CTRL_TRIANGLE){sceKernelDelayThread(120000);return;}sceKernelDelayThread(30000);}}
 
 /* Startup connection screen: live Wi-Fi signal while the PSP joins the network. */
 void ui_connect_status(const char *name,const char *status,int pct,long secs){
