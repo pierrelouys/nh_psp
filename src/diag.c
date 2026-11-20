@@ -5,6 +5,7 @@
  * Timeline and profile lines obey the Logging setting; error blocks are always written. Written
  * line-by-line and flushed, so it survives a crash or a hang. */
 #include "app.h"
+#include "memory.h"
 #include "build_stamp.h"
 #include <stdarg.h>
 #include <time.h>
@@ -55,9 +56,10 @@ void nh_fatal(const char *fmt, ...) {
 }
 
 void nh_diag_mem(const char *tag) {
-    uint32_t free_bytes = 0;
-    if (ui_free_memory_get(&free_bytes))
-        nh_diag("MEM %s malloc_free=%.2fMiB (sampled)", tag ? tag : "", (double)free_bytes / 1048576.0);
+    NhMemStatus st;
+    if (nh_memory_sample(&st))
+        nh_diag("MEM %s malloc_free=%.2fMiB top_block=%.2fMiB in_use=%.2fMiB", tag ? tag : "",
+                (double)st.total_available / 1048576.0, (double)st.top_block / 1048576.0, (double)st.in_use / 1048576.0);
     else
         nh_diag("MEM %s malloc_free=unavailable", tag ? tag : "");
 }

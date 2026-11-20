@@ -1,4 +1,5 @@
 #include "app.h"
+#include "memory.h"
 #include "memprof.h"
 #include <sys/stat.h>
 
@@ -145,71 +146,92 @@ static int run_gallery_browser(const char *title, int mode){
     }
 }
 
-/* Search results come in fixed-size API pages (25), which we show 4 at a time.
- * Only the metadata of the current API page is kept; thumbnails are loaded for
- * the 4 on screen. Navigation is bounded by num_pages from the response. */
-static int run_search_browser(const char *query){
-    static Gallery results[NH_SEARCH_MAX];
-    Gallery shown[MAX_GALLERIES];
-    memset(shown,0,sizeof(shown));
-    int shown_count=0,api_page=1,sub=0,selected=0;
-    int loaded=0,res_count=0,num_pages=0,per_page=0,total=0,max_page=0;
-    char title[160];
-    for(;;){
-        if(loaded!=api_page){
-            loaded=0;
-            ui_message("NHPSP","Searching...");
-            int np=0,pp=0,tot=0;
-            int n=nh_fetch_search(query,api_page,results,NH_SEARCH_MAX,&np,&pp,&tot);
-            if(n<0){
-                char err[300];
-                snprintf(err,sizeof(err),"Search failed.\n%s\n\nDetails: %s",nh_last_error(),nh_path("nhpsp.log"));
-                if(!net_request_failure_choice(err)){nh_free_galleries(shown,shown_count);return 0;}
-                continue;
-            }
-            if(n==0){
-                if(api_page==1){
-                    char m[200];snprintf(m,sizeof(m),"No results for \"%.60s\".\n\n" SYM_TRIANGLE " back",query);
-                    ui_message("SEARCH",m);ui_wait_exit();
-                    nh_free_galleries(shown,shown_count);return 0;
-                }
-                max_page=api_page-1;api_page=max_page;sub=1000;continue;   /* ran past the end */
-            }
-            loaded=api_page;res_count=n;
-            if(np>0)num_pages=np;
-            if(pp>0)per_page=pp;
-            if(tot>0)total=tot;
-        }
-        int spp=((per_page>0?per_page:res_count)+MAX_GALLERIES-1)/MAX_GALLERIES;   /* screens per API page */
-        int subs=(res_count+MAX_GALLERIES-1)/MAX_GALLERIES;
-        if(sub>=subs)sub=subs-1;
-        if(sub<0)sub=0;
-        int has_next=num_pages>0?api_page<num_pages:(max_page==0||api_page<max_page);
+/* Search results come in fixed-size API pages (25), but are shown as one continuous list, 4 at a
+ * time. A screen can straddle two API pages (25 = 6 screens + 1 left over), so a lone trailing
+ * result is never shown on a screen of its own. A two-slot cache (slot = API page parity) holds the
+ * current page and its neighbour. Navigation is bounded by total / num_pages from the response, and
+ * by the first short or empty page when the response carries no totals. */
+#define SEARCH_UNBOUNDED 0x7fffffff
 
+/* Results on API page p (cached; fetched on demand). 0 = past the end. *quit is set if the user
+ * gave up after a failed request. */
+static int search_get_page(const char *query,int p,Gallery cache[2][NH_SEARCH_MAX],int cache_page[2],int cache_n[2],
+                           int *num_pages,int *per_page,int *total,int *quit){
+    int slot=p&1;
+    if(cache_page[slot]==p)return cache_n[slot];
+    for(;;){
+        int np=0,pp=0,tot=0,n;
+        ui_message("NHPSP","Searching...");
+        n=nh_fetch_search(query,p,cache[slot],NH_SEARCH_MAX,&np,&pp,&tot);
+        if(n<0){
+            char err[300];
+            snprintf(err,sizeof(err),"Search failed.\n%s\n\nDetails: %s",nh_last_error(),nh_path("nhpsp.log"));
+            if(!net_request_failure_choice(err)){*quit=1;return 0;}
+            continue;
+        }
+        cache_page[slot]=p;cache_n[slot]=n;
+        if(np>0)*num_pages=np;
+        if(pp>0)*per_page=pp;
+        if(tot>0)*total=tot;
+        return n;
+    }
+}
+
+static int run_search_browser(const char *query){
+    static Gallery cache[2][NH_SEARCH_MAX];
+    int cache_page[2]={0,0},cache_n[2]={0,0};
+    Gallery shown[MAX_GALLERIES];
+    int shown_count=0,screen=0,selected=0;
+    int num_pages=0,per_page=0,total=0,limit=0,quit=0,n1;
+    char title[160];
+    memset(shown,0,sizeof(shown));
+    n1=search_get_page(query,1,cache,cache_page,cache_n,&num_pages,&per_page,&total,&quit);
+    if(quit)return 0;
+    if(n1==0){
+        char m[200];snprintf(m,sizeof(m),"No results for \"%.60s\".\n\n" SYM_TRIANGLE " back",query);
+        ui_message("SEARCH",m);ui_wait_exit();
+        return 0;
+    }
+    if(per_page<=0)per_page=n1;
+    if(per_page>NH_SEARCH_MAX)per_page=NH_SEARCH_MAX;
+    limit=total>0?total:(num_pages==1?n1:SEARCH_UNBOUNDED);   /* number of results; unbounded until known */
+    for(;;){
+        int start=screen*MAX_GALLERIES,want,i,has_next;
         nh_free_galleries(shown,shown_count);
         memset(shown,0,sizeof(shown));
-        shown_count=res_count-sub*MAX_GALLERIES;
-        if(shown_count>MAX_GALLERIES)shown_count=MAX_GALLERIES;
-        memcpy(shown,&results[sub*MAX_GALLERIES],(size_t)shown_count*sizeof(Gallery));
+        shown_count=0;
+        want=limit-start;
+        if(want>MAX_GALLERIES)want=MAX_GALLERIES;
+        for(i=0;i<want;i++){
+            int idx=start+i,p=idx/per_page+1,off=idx%per_page;
+            int n=search_get_page(query,p,cache,cache_page,cache_n,&num_pages,&per_page,&total,&quit);
+            if(quit)return 0;
+            if(n<per_page){int lim=(p-1)*per_page+n;if(lim<limit)limit=lim;}   /* a short page is the last one */
+            if(off>=n)break;
+            memcpy(&shown[i],&cache[p&1][off],sizeof(Gallery));
+            shown_count=i+1;
+        }
+        if(shown_count==0){
+            if(screen>0){screen--;continue;}   /* ran past the end */
+            return 0;
+        }
+        has_next=start+shown_count<limit;
         if(settings_load_thumbnails()) ui_message("NHPSP","Loading thumbnails...");
         nh_load_thumbs(shown,shown_count);
         if(selected>=shown_count)selected=shown_count-1;
         if(selected<0)selected=0;
         if(total>0)snprintf(title,sizeof(title),"SEARCH: %.80s (%d results)",query,total);
         else snprintf(title,sizeof(title),"SEARCH: %.100s",query);
-        int disp=(api_page-1)*spp+sub+1;
 
         for(;;){
-            ui_home(shown,shown_count,selected,disp-1,title);
+            ui_home(shown,shown_count,selected,screen,title);
             int a=ui_poll();if(!a)continue;
             if(a&PSP_CTRL_TRIANGLE){nh_free_galleries(shown,shown_count);return 0;}
             if(a&PSP_CTRL_LTRIGGER){
-                if(sub>0){sub--;selected=0;break;}
-                if(api_page>1){api_page--;sub=1000;selected=0;break;}
+                if(screen>0){screen--;selected=0;break;}
             }
             else if(a&PSP_CTRL_RTRIGGER){
-                if(sub+1<subs){sub++;selected=0;break;}
-                if(has_next){api_page++;sub=0;selected=0;break;}
+                if(has_next){screen++;selected=0;break;}
             }
             else if(a&PSP_CTRL_LEFT){if((selected&1)==1)selected--;}
             else if(a&PSP_CTRL_RIGHT){if((selected&1)==0&&selected+1<shown_count)selected++;}
@@ -377,13 +399,11 @@ int main(int argc, char **argv) {
     sceCtrlSetSamplingCycle(0);
     sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
 
+    nh_memory_start();   /* measure the heap end now, while nothing else allocates */
+    memprof_mark("memory-monitor-started");
     memprof_mark("before-ui-init");
     if (!ui_init()) { memprof_mark("ui-init-failed"); memprof_end(); sceKernelExitGame(); return 0; }
     memprof_mark("after-ui-init-font-and-framebuffers");
-    if (settings_show_free_memory()) {
-        /* ui_present() performs the first probe after displaying this screen. */
-        ui_message("NHPSP", "Measuring available memory...");
-    }
     nh_diag_mem("start");
     memprof_mark("before-wifi-startup");
     int wifi = connect_wifi();

@@ -98,10 +98,6 @@ void ui_draw_bitmap_crop_fast(const uint32_t *pixels, int pw, int ph, int sx, in
 void ui_draw_bitmap_crop_tate(const uint32_t *pixels, int pw, int ph, int sx, int sy, int sw, int sh, int x, int y, int w, int h, int fast);
 void ui_bitmap_scale_cache_invalidate(void);
 void ui_present(void);
-int ui_free_memory_get(uint32_t *bytes);
-void ui_free_memory_refresh(void);
-void ui_free_memory_probe_pause(void);
-void ui_free_memory_probe_resume(void);
 void font_draw(int x, int y, int scale, const char *s, uint32_t color);
 void ui_draw_marquee(int x,int y,int w,int scale,const char *s,uint32_t color);
 void ui_connect_status(const char *name,const char *status,int pct,long secs);

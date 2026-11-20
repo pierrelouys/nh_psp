@@ -2,6 +2,7 @@
 #include "font.h"
 #include <psputility_osk.h>
 #include "memprof.h"
+#include "memory.h"
 #include <stdlib.h>
 #include <pspge.h>
 
@@ -38,121 +39,35 @@ static size_t fb_bytes(void){return(size_t)FB_W*(size_t)SCREEN_H*sizeof(uint32_t
 static uint32_t *framebuffer(void){return g_draw_fb;}
 static unsigned int now_ms(void){return (unsigned int)(sceKernelGetSystemTimeLow()/1000u);}
 
-/* Free-memory measurement: keep the allocation algorithm from the supplied
- * sample, including its dedicated 16 KiB user thread. The UI thread waits for
- * that worker at controlled idle/input boundaries, so application code does
- * not allocate while the probe temporarily occupies almost all free heap. */
+/* Free-memory counter: a cheap mallinfo()/sbrk() sample (src/memory.c), taken after a frame is on
+ * screen at most once per FREE_MEM_REFRESH_MS. It allocates nothing and needs no worker thread, so it
+ * never has to be paused while other threads download or decode. */
 #define FREE_MEM_MIB (1024U * 1024U)
-#define FREE_MEM_POINTER_BATCH 10U
 #define FREE_MEM_REFRESH_MS 1000U
-static volatile uint32_t g_free_memory_worker_result;
-static volatile int g_free_memory_worker_done;
 static uint32_t g_free_memory_bytes;
 static unsigned int g_free_memory_sample_ms;
-static unsigned int g_free_memory_last_attempt_ms;
 static int g_free_memory_valid;
 static int g_free_memory_updates_enabled;
-static int g_free_memory_probe_paused;
 
-/* Exact largest-block search used in psp_free_memory/main.c. */
-static uint32_t free_memory_find_largest_block(void){
-    uint32_t accepted=0,step=FREE_MEM_MIB;
-    while(step){
-        uint32_t candidate=accepted+step;
-        void *block=malloc((size_t)candidate);
-        if(block){accepted=candidate;free(block);}
-        else step>>=1;
-    }
-    return accepted;
-}
-
-/* Exact total-available strategy used in the supplied sample. */
-static uint32_t free_memory_measure_total_available(void){
-    void **blocks=NULL;
-    uint32_t count=0,capacity=0,total=0;
-    for(;;){
-        if(count==capacity){
-            uint32_t next=capacity+FREE_MEM_POINTER_BATCH;
-            void **grown=(void**)realloc(blocks,(size_t)next*sizeof(*blocks));
-            if(!grown)break;
-            total+=(next-capacity)*(uint32_t)sizeof(*blocks);
-            blocks=grown;
-            capacity=next;
-        }
-        {
-            uint32_t largest=free_memory_find_largest_block();
-            void *block;
-            if(!largest)break;
-            block=malloc((size_t)largest);
-            if(!block)break;
-            blocks[count++]=block;
-            total+=largest;
-        }
-    }
-    while(count)free(blocks[--count]);
-    free(blocks);
-    return total;
-}
-
-static int free_memory_worker(SceSize args,void *argp){
-    (void)args;(void)argp;
-    g_free_memory_worker_result=free_memory_measure_total_available();
-    g_free_memory_worker_done=1;
-    return 0;
-}
-
-static void free_memory_refresh_if_due(int force){
+static void free_memory_refresh_if_due(void){
     unsigned int now;
-    SceUID worker;
-    int start_result;
-    if(!g_free_memory_updates_enabled || g_free_memory_probe_paused)return;
-    if(!settings_show_free_memory()){
-        g_free_memory_valid=0;
-        g_free_memory_last_attempt_ms=0;
-        return;
-    }
+    NhMemStatus st;
+    if(!g_free_memory_updates_enabled)return;
+    if(!settings_show_free_memory()){g_free_memory_valid=0;return;}
     now=now_ms();
-    if(!force){
-        if(g_free_memory_last_attempt_ms &&
-           (unsigned int)(now-g_free_memory_last_attempt_ms)<FREE_MEM_REFRESH_MS)return;
-        if(g_free_memory_valid &&
-           (unsigned int)(now-g_free_memory_sample_ms)<FREE_MEM_REFRESH_MS)return;
-    }
-    g_free_memory_last_attempt_ms=now;
-    /* Never keep displaying an old value after a failed sampling attempt. */
-    g_free_memory_valid=0;
-    g_free_memory_worker_result=0;
-    g_free_memory_worker_done=0;
-    worker=sceKernelCreateThread("NHPSP FreeMem",free_memory_worker,32,0x4000,PSP_THREAD_ATTR_USER,NULL);
-    if(worker<0)return;
-    start_result=sceKernelStartThread(worker,0,NULL);
-    if(start_result<0){sceKernelDeleteThread(worker);return;}
-
-    /* Waiting here is intentional: the sample's worker performs a near-total
-     * heap probe. This runs only at UI/input boundaries, after the displayed
-     * frame is on screen. Independent app workers that allocate concurrently
-     * (the parallel thumbnail batch) explicitly suspend sampling until joined. */
-    while(!g_free_memory_worker_done)sceKernelDelayThread(1000);
-    sceKernelWaitThreadEnd(worker,NULL);
-    sceKernelDeleteThread(worker);
-    if(g_free_memory_worker_result){
-        g_free_memory_bytes=g_free_memory_worker_result;
-        g_free_memory_sample_ms=now_ms();
+    if(g_free_memory_valid&&(unsigned int)(now-g_free_memory_sample_ms)<FREE_MEM_REFRESH_MS)return;
+    if(nh_memory_sample(&st)){
+        g_free_memory_bytes=st.total_available;
+        g_free_memory_sample_ms=now;
         g_free_memory_valid=1;
-    }
+    }else g_free_memory_valid=0;
 }
-
-void ui_free_memory_refresh(void){free_memory_refresh_if_due(1);}
-void ui_free_memory_probe_pause(void){g_free_memory_probe_paused=1;}
-void ui_free_memory_probe_resume(void){if(g_free_memory_probe_paused){g_free_memory_probe_paused=0;g_free_memory_valid=0;g_free_memory_last_attempt_ms=0;}}
 
 static void draw_free_memory_overlay(void){
     char label[32];
     int width,x;
     if(!settings_show_free_memory())return;
-    if(g_free_memory_probe_paused){
-        snprintf(label,sizeof(label),"MEM BUSY");
-    }else if(g_free_memory_valid){
+    if(g_free_memory_valid){
         unsigned int whole=g_free_memory_bytes/FREE_MEM_MIB;
         unsigned int hundredths=((g_free_memory_bytes%FREE_MEM_MIB)*100U)/FREE_MEM_MIB;
         snprintf(label,sizeof(label),"MEM %u.%02u MiB",whole,hundredths);
@@ -166,13 +81,6 @@ static void draw_free_memory_overlay(void){
     width=font_width(1,label);x=SCREEN_W-6-width;if(x<2)x=2;
     ui_fill_rect_alpha(x-3,0,width+6,16,0x88000000);
     font_draw_box(x,2,width,1,label,UI_COLOR_ALT,0);
-}
-
-int ui_free_memory_get(uint32_t *bytes){
-    free_memory_refresh_if_due(0);
-    if(!bytes || !g_free_memory_valid || g_free_memory_probe_paused || !settings_show_free_memory())return 0;
-    *bytes=g_free_memory_bytes;
-    return 1;
 }
 
 int ui_init(void){
@@ -655,7 +563,7 @@ void ui_present(void){if(!g_draw_fb||!g_display_fb)return;draw_free_memory_overl
     sceDisplayWaitVblankStart();
     /* Sample only after the frame is on screen. The first ui_init frame is
      * intentionally excluded; updates are enabled after ui_init completes. */
-    free_memory_refresh_if_due(0);
+    free_memory_refresh_if_due();
 }
 
 static int utf8_prev(const char *s,int end){int i=end-1;if(i<0)return 0;while(i>0&&((unsigned char)s[i]&0xC0)==0x80)i--;return i;}
@@ -1116,7 +1024,7 @@ void ui_home(const Gallery *g,int count,int selected,int page,const char *title)
 int ui_poll(void){
     SceCtrlData pad;
     sceCtrlReadBufferPositive(&pad,1);
-    free_memory_refresh_if_due(0);
+    free_memory_refresh_if_due();
     sceCtrlReadBufferPositive(&pad,1);
     uint32_t now=pad.Buttons,pressed=now&~g_last_buttons;g_last_buttons=now;
     if(pressed)sceKernelDelayThread(120000);else sceKernelDelayThread(30000);
@@ -1125,7 +1033,7 @@ int ui_poll(void){
 void ui_read_input(uint32_t *pressed,uint32_t *held,int *analog_x,int *analog_y){
     SceCtrlData pad;
     sceCtrlReadBufferPositive(&pad,1);
-    free_memory_refresh_if_due(0);
+    free_memory_refresh_if_due();
     sceCtrlReadBufferPositive(&pad,1);
     uint32_t now=pad.Buttons;
     if(pressed)*pressed=now&~g_last_buttons;
@@ -1134,7 +1042,7 @@ void ui_read_input(uint32_t *pressed,uint32_t *held,int *analog_x,int *analog_y)
     if(analog_y)*analog_y=(int)pad.Ly-128;
     g_last_buttons=now;
 }
-void ui_wait_exit(void){ui_wait_buttons_released();for(;;){SceCtrlData pad;sceCtrlReadBufferPositive(&pad,1);free_memory_refresh_if_due(0);if(pad.Buttons&PSP_CTRL_TRIANGLE){sceKernelDelayThread(120000);return;}sceKernelDelayThread(30000);}}
+void ui_wait_exit(void){ui_wait_buttons_released();for(;;){SceCtrlData pad;sceCtrlReadBufferPositive(&pad,1);free_memory_refresh_if_due();if(pad.Buttons&PSP_CTRL_TRIANGLE){sceKernelDelayThread(120000);return;}sceKernelDelayThread(30000);}}
 
 /* Startup connection screen: live Wi-Fi signal while the PSP joins the network. */
 void ui_connect_status(const char *name,const char *status,int pct,long secs){
