@@ -50,7 +50,21 @@ void nh_log_page_error(const GalleryInfo *info, int page, const char *stage, con
     append_page_log(info,page,stage,detail);
 }
 
-static int load_thumb_url(Gallery *g, const char *url, const char *decode_note){
+/* The thumbnail host also serves "<name>.png" as "<name>.png.webp". A lossy WebP decodes on the Media
+ * Engine (~150 ms) while the PNG costs ~2.3 s of main CPU, so PNG thumbnails are requested as WebP first
+ * and the original PNG stays as the fallback (download failure or decode failure). */
+static int thumb_png_webp_url(const char *url,char *out,size_t cap){
+    size_t n=url?strlen(url):0;
+    const char *e;
+    if(n<5||n+6>cap) return 0;
+    e=url+n-4;
+    if(e[0]!='.'||(e[1]|32)!='p'||(e[2]|32)!='n'||(e[3]|32)!='g') return 0;
+    memcpy(out,url,n);
+    memcpy(out+n,".webp",6);
+    return 1;
+}
+
+static int load_thumb_raw(Gallery *g, const char *url, const char *decode_note){
     unsigned char *data=NULL; size_t len=0; long s=0;
     if(!url || !*url) return 0;
     unsigned int t0=nh_ms();
@@ -61,6 +75,15 @@ static int load_thumb_url(Gallery *g, const char *url, const char *decode_note){
     int ok=image_load_memory(data,len,&g->thumb_pixels,&g->thumb_w,&g->thumb_h,96,96);
     nh_diag("THUMB gallery=%d download=%ums decode=%ums %s",g->id,t1-t0,nh_ms()-t1,ok?"ok":"DECODE FAILED");
     free(data); return ok;
+}
+
+static int load_thumb_url(Gallery *g, const char *url, const char *decode_note){
+    char v[256];
+    if(thumb_png_webp_url(url,v,sizeof(v))){
+        if(load_thumb_raw(g,v,decode_note)) return 1;
+        nh_diag("THUMB gallery=%d .png.webp failed (%s); falling back to PNG",g?g->id:0,nh_last_error());
+    }
+    return load_thumb_raw(g,url,decode_note);
 }
 
 static int load_thumb_exact(Gallery *g, const char *decode_note){
@@ -94,6 +117,7 @@ typedef struct {
     int ok;
     volatile int done;
     int fallback_worked;
+    int used_variant;         /* downloaded <url>.webp in place of the PNG; PNG is the fallback */
     int curl_code;
     unsigned int download_ms;
     int slot;                 /* persistent curl handle used by this worker */
@@ -107,6 +131,16 @@ static void log_thumb_failure(const Gallery *g);
 static void thumb_decode_finished(Gallery *g, ThumbDownloadJob *job, int ok, unsigned int decode_ms,
                                   int *ready, int decoded, int downloaded, int count, const char *by){
     char act[64];
+    if(!ok && job->used_variant){
+        unsigned int tf=nh_ms();
+        nh_diag("THUMB gallery=%d .png.webp decode failed (%s); fetching the PNG",g->id,image_last_error());
+        free(job->data);
+        job->data=NULL;
+        job->used_variant=0;
+        ok=load_thumb_raw(g,g->thumb_url,"Decoding thumbnail");
+        decode_ms+=nh_ms()-tf;
+        by="CPU-PNG";
+    }
     nh_diag("THUMB gallery=%d download=%ums decode=%ums by=%s bytes=%lu %s",
             g->id,job->download_ms,decode_ms,by,(unsigned long)job->len,ok?"ok":"DECODE FAILED");
     if(!ok){
@@ -139,11 +173,25 @@ static int thumb_download_worker(SceSize args, void *argp) {
     memcpy(&job, argp, sizeof(job));
     if (!job) return -1;
     t0 = nh_ms();
-    job->ok = http_get_to_memory_threaded(job->url, &job->data, &job->len,
-                                          NH_THUMB_MAX_BYTES, &job->status,
-                                          &job->fallback_worked,
-                                          &job->curl_code,
-                                          job->error, sizeof(job->error), job->slot);
+    {
+        char v[sizeof(job->url)];
+        job->ok = 0;
+        job->used_variant = 0;
+        if (thumb_png_webp_url(job->url, v, sizeof(v))) {
+            job->ok = http_get_to_memory_threaded(v, &job->data, &job->len,
+                                                  NH_THUMB_MAX_BYTES, &job->status,
+                                                  &job->fallback_worked,
+                                                  &job->curl_code,
+                                                  job->error, sizeof(job->error), job->slot);
+            job->used_variant = job->ok;
+        }
+        if (!job->ok)
+            job->ok = http_get_to_memory_threaded(job->url, &job->data, &job->len,
+                                                  NH_THUMB_MAX_BYTES, &job->status,
+                                                  &job->fallback_worked,
+                                                  &job->curl_code,
+                                                  job->error, sizeof(job->error), job->slot);
+    }
     job->download_ms = nh_ms() - t0;
     job->stack_free = sceKernelGetThreadStackFreeSize(0);
     job->done=1;
@@ -253,7 +301,6 @@ void nh_load_thumbs(Gallery *out,int count){
          * only, and each response buffer is freed immediately after decode. */
         {
             int active=0, finished=0, downloaded=0, decoded=0, ready=0;
-            int decode_clock_started=0;
             int processed[MAX_GALLERIES];
             int last_waiting=-1;
             memset(processed,0,sizeof(processed));
@@ -263,9 +310,6 @@ void nh_load_thumbs(Gallery *out,int count){
                 snprintf(act,sizeof(act),"Downloading 0/%d",count);
                 ui_loading_note(act);
             }
-            /* Keep the lower clock during pure network wait. Raise to 333 MHz
-             * immediately before the first decode, hold it across the rest of
-             * this batch, and restore it once after the last decode. */
             int me_pending=0;
             ImageAsync *pend_ia[MAX_GALLERIES];
             unsigned int pend_t0[MAX_GALLERIES];
@@ -315,10 +359,6 @@ void nh_load_thumbs(Gallery *out,int count){
                             snprintf(act,sizeof(act),"Decoding %d/%d",decoded+1,downloaded);
                             ui_loading_note(act);
                             http_set_activity(act);
-                            if(!decode_clock_started){
-                                image_decode_batch_begin();
-                                decode_clock_started=1;
-                            }
                             dt=nh_ms();
                             /* Free Media Engine? Give it this image and keep the CPU for the next one. */
                             ia=image_async_begin(job->data,job->len,96,96);   /* NULL: not an ME format */
@@ -393,7 +433,6 @@ void nh_load_thumbs(Gallery *out,int count){
                 snprintf(act,sizeof(act),"Downloading %d/%d",i+1,count);
                 ui_loading_note(act);
                 http_set_activity(act);
-                image_decode_batch_begin();
                 {
                     char decode_act[48];
                     snprintf(decode_act,sizeof(decode_act),"Decoding %d/%d",i+1,count);
@@ -417,7 +456,6 @@ void nh_load_thumbs(Gallery *out,int count){
                 }
             }
         }
-        image_decode_batch_end();
         ui_free_memory_probe_resume();
         for(int i=0;i<count;i++){
             if(started[i] && !jobs[i].ok && out[i].thumb_url[0]){

@@ -53,85 +53,6 @@ static void image_report_activity(const char *text) {
     http_set_activity(text);
 }
 
-/* Keep the CPU at the fastest supported decode clock only while image work is
- * active. Restore the exact CPU/bus frequencies that were in effect before
- * entering the decoder, including early-error exits. */
-typedef struct {
-    int active;
-    int cpu;
-    int bus;
-} ImageClockBoost;
-
-static void image_clock_boost_begin(ImageClockBoost *clock) {
-    int rc;
-    static int logged_unreachable;      /* once the clock proved immovable, stop retrying (and waiting) */
-    if (!clock) return;
-    memset(clock, 0, sizeof(*clock));
-    clock->cpu = scePowerGetCpuClockFrequency();
-    clock->bus = scePowerGetBusClockFrequency();
-    if (clock->cpu <= 0 || clock->bus <= 0) return;
-    if (clock->cpu >= 333 && clock->bus >= 166) return;
-    if (logged_unreachable) return;
-    /* PSPSDK: cpufreq <= pllfreq and busfreq*2 <= pllfreq, so 333/333/166 is the valid top setting. The
-     * individual cpu/bus setters cannot raise the clock above the current PLL (they fail with 0x800001FE
-     * while the PLL is at 222), so only this combined call can work. */
-    rc = scePowerSetClockFrequency(333, 333, 166);
-    for (int waited = 0; waited <= 100; waited += 10) {      /* let the change settle before judging it */
-        if (rc == 0 && scePowerGetCpuClockFrequency() >= 330) {
-            clock->active = 1;
-            return;
-        }
-        sceKernelDelayThread(10000);
-    }
-    if (!logged_unreachable) {
-        logged_unreachable = 1;
-        nh_diag("image decode: 333 MHz NOT reached (scePowerSetClockFrequency(333,333,166) rc=0x%08X, "
-                "100 ms later cpu/bus = %d/%d MHz, before = %d/%d MHz); decode runs at the current clock.",
-                (unsigned int)rc, scePowerGetCpuClockFrequency(), scePowerGetBusClockFrequency(),
-                clock->cpu, clock->bus);
-    }
-}
-
-static void image_clock_boost_end(ImageClockBoost *clock) {
-    int pll, rc;
-    if (!clock || !clock->active) return;
-    pll = clock->cpu;
-    if (clock->bus * 2 > pll) pll = clock->bus * 2;
-    if (pll > 333) pll = 333;
-    if (pll < 19) pll = 19;
-    rc = scePowerSetClockFrequency(pll, clock->cpu, clock->bus);
-    if (rc < 0) nh_diag("image decode could not restore %d/%d MHz: 0x%08X",
-                        clock->cpu, clock->bus, (unsigned int)rc);
-    clock->active = 0;
-}
-
-/* Batch callers boost once at the first decode, keep the CPU at 333 MHz
- * through all remaining decodes, and restore the original clock after the
- * entire thumbnail batch has finished. */
-static ImageClockBoost g_image_batch_clock;
-static int g_image_batch_scope;
-
-void image_decode_batch_begin(void) {
-    if (!g_image_batch_scope) {
-        image_clock_boost_begin(&g_image_batch_clock);
-        g_image_batch_scope = 1;
-        nh_diag("IMAGE batch clock %s cpu=%d bus=%d",
-                g_image_batch_clock.active ? "boosted" : "unchanged",
-                scePowerGetCpuClockFrequency(), scePowerGetBusClockFrequency());
-    }
-}
-
-void image_decode_batch_end(void) {
-    if (g_image_batch_scope) {
-        int changed = g_image_batch_clock.active;
-        image_clock_boost_end(&g_image_batch_clock);
-        g_image_batch_scope = 0;
-        if (changed)
-            nh_diag("IMAGE batch clock restored cpu=%d bus=%d",
-                    scePowerGetCpuClockFrequency(), scePowerGetBusClockFrequency());
-    }
-}
-
 static int g_psp_jpeg_module_loaded;
 static int g_psp_jpeg_initialized;
 
@@ -226,7 +147,6 @@ const char *image_last_error(void) {
 }
 
 void image_shutdown(void) {
-    image_decode_batch_end();
     if (g_psp_jpeg_initialized) {
         int rc = sceJpegFinishMJpeg();
         if (rc < 0) nh_diag("JPEG Media Engine finish failed: 0x%08X", (unsigned int)rc);
@@ -282,16 +202,20 @@ static void image_target_size(int source_w, int source_h, int max_w, int max_h,
     *output_h = h;
 }
 
-static double image_sinc(double x) {
-    const double pi = 3.14159265358979323846;
-    if (x > -1.0e-9 && x < 1.0e-9) return 1.0;
-    return sin(pi * x) / (pi * x);
-}
-
-static double image_lanczos3(double x) {
-    x = fabs(x);
-    if (x >= 3.0) return 0.0;
-    return image_sinc(x) * image_sinc(x / 3.0);
+/* Lanczos-3 kernel in single precision. The PSP FPU is single-precision only, so double sin() is a
+ * software routine costing ~100 us per call (a 400x565 -> 193x272 resize spent 1.3 s building weights).
+ * sinc(x) * sinc(x/3) = 3 * sin(t/3) * sin(t) / t^2 with t = pi*x, and sin(t) = s * (3 - 4 s^2) for
+ * s = sin(t/3), so one sinf() per tap is enough. */
+static float image_lanczos3f(float x) {
+    const float pi = 3.14159265358979f;
+    float t, s, s3;
+    x = fabsf(x);
+    if (x >= 3.0f) return 0.0f;
+    if (x < 1.0e-6f) return 1.0f;
+    t = pi * x;
+    s = sinf(t * (1.0f / 3.0f));
+    s3 = s * (3.0f - 4.0f * s * s);
+    return 3.0f * s * s3 / (t * t);
 }
 
 static void image_axis_dispose(ImageAxis *axis) {
@@ -309,6 +233,8 @@ static void image_axis_dispose(ImageAxis *axis) {
 static int image_axis_init(ImageAxis *axis, int source_size, int dest_size) {
     double scale;
     size_t total = 0;
+    int max_count = 1;
+    float *tap = NULL;
     if (!axis || source_size <= 0 || dest_size <= 0 || dest_size > source_size) return 0;
     memset(axis, 0, sizeof(*axis));
     axis->source_size = source_size;
@@ -345,6 +271,7 @@ static int image_axis_init(ImageAxis *axis, int source_size, int dest_size) {
         }
         axis->start[d] = first;
         axis->count[d] = last - first + 1;
+        if (axis->count[d] > max_count) max_count = axis->count[d];
         axis->off[d] = total;
         if (total > (size_t)-1 - (size_t)axis->count[d]) goto fail;
         total += (size_t)axis->count[d];
@@ -354,34 +281,35 @@ static int image_axis_init(ImageAxis *axis, int source_size, int dest_size) {
     if (!axis->weights) goto fail;
     axis->total = total;
 
+    tap = (float *)malloc((size_t)max_count * sizeof(float));
+    if (!tap) goto fail;
     {
+        const float inv_scale = (float)(1.0 / scale);
         size_t offset = 0;
         for (int d = 0; d < dest_size; ++d) {
-            double center = ((double)d + 0.5) * scale - 0.5;
-            double sum = 0.0;
+            const float center = (float)(((double)d + 0.5) * scale - 0.5);
+            float sum = 0.0f;
             int isum = 0;
             int nearest_tap = 0;
-            double nearest_dist = 1.0e30;
+            float nearest_dist = 1.0e30f;
             for (int j = 0; j < axis->count[d]; ++j) {
-                int sx = axis->start[d] + j;
-                double distance = ((double)sx - center) / scale;
-                double weight = image_lanczos3(distance);
+                float dx = (float)(axis->start[d] + j) - center;
+                float adx = fabsf(dx);
+                tap[j] = image_lanczos3f(dx * inv_scale);
                 axis->weights[offset + (size_t)j] = 0;
-                sum += weight;
-                if (fabs((double)sx - center) < nearest_dist) {
-                    nearest_dist = fabs((double)sx - center);
+                sum += tap[j];
+                if (adx < nearest_dist) {
+                    nearest_dist = adx;
                     nearest_tap = j;
                 }
             }
-            if (fabs(sum) < 1.0e-12) {
+            if (fabsf(sum) < 1.0e-9f) {
                 axis->weights[offset + (size_t)nearest_tap] = IMAGE_FILTER_ONE;
                 isum = IMAGE_FILTER_ONE;
             } else {
+                const float norm = (float)IMAGE_FILTER_ONE / sum;
                 for (int j = 0; j < axis->count[d]; ++j) {
-                    int sx = axis->start[d] + j;
-                    double distance = ((double)sx - center) / scale;
-                    double weight = image_lanczos3(distance) / sum;
-                    long q = lround(weight * (double)IMAGE_FILTER_ONE);
+                    long q = lroundf(tap[j] * norm);
                     if (q < -32768L) q = -32768L;
                     if (q > 32767L) q = 32767L;
                     axis->weights[offset + (size_t)j] = (int16_t)q;
@@ -398,8 +326,10 @@ static int image_axis_init(ImageAxis *axis, int source_size, int dest_size) {
             offset += (size_t)axis->count[d];
         }
     }
+    free(tap);
     return 1;
 fail:
+    free(tap);
     image_axis_dispose(axis);
     return 0;
 }
@@ -835,6 +765,9 @@ static int load_png_mem(const unsigned char *data, size_t len,
     png_uint_32 w, h;
     int depth, type, interlace;
     png_size_t rowbytes;
+    /* Stage timers (microseconds, PSP system time): where a PNG decode spends its time. */
+    unsigned int pt_start = sceKernelGetSystemTimeLow(), pt_mark;
+    unsigned int pt_info = 0, pt_init = 0, pt_read = 0, pt_put = 0, pt_end = 0, pt_finish = 0;
     if (!sink) {
         image_set_error("PNG downscale state allocation failed");
         return 0;
@@ -867,6 +800,7 @@ static int load_png_mem(const unsigned char *data, size_t len,
     }
     mem.p = data; mem.len = len; mem.pos = 0;
     png_set_read_fn(png, &mem, png_read_mem);
+    pt_mark = sceKernelGetSystemTimeLow();
     png_read_info(png, info);
     png_get_IHDR(png, info, &w, &h, &depth, &type, &interlace, NULL, NULL);
     if (interlace != PNG_INTERLACE_NONE) {
@@ -893,6 +827,7 @@ static int load_png_mem(const unsigned char *data, size_t len,
             png_set_add_alpha(png, 0xFF, PNG_FILLER_AFTER);
     }
     png_read_update_info(png, info);
+    pt_info = sceKernelGetSystemTimeLow() - pt_mark;
     rowbytes = png_get_rowbytes(png, info);
     if (rowbytes < (png_size_t)w * 4U) {
         image_set_error("PNG RGBA row is shorter than expected");
@@ -900,11 +835,13 @@ static int load_png_mem(const unsigned char *data, size_t len,
         free(sink);
         return 0;
     }
+    pt_mark = sceKernelGetSystemTimeLow();
     if (!image_sink_init(sink, (int)w, (int)h, max_w, max_h)) {
         png_destroy_read_struct(&png, &info, NULL);
         free(sink);
         return 0;
     }
+    pt_init = sceKernelGetSystemTimeLow() - pt_mark;
     row = (png_bytep)malloc(rowbytes);
     if (!row) {
         image_set_error("PNG row allocation failed");
@@ -914,19 +851,39 @@ static int load_png_mem(const unsigned char *data, size_t len,
         return 0;
     }
     for (png_uint_32 sy = 0; sy < h; ++sy) {
+        unsigned int t_a = sceKernelGetSystemTimeLow(), t_b, t_c;
         png_read_row(png, (png_bytep)row, NULL);
+        t_b = sceKernelGetSystemTimeLow();
         for (png_uint_32 sx = 0; sx < w; ++sx) {
             unsigned char *q = (unsigned char *)row + (size_t)sx * 4U;
             image_sink_put(sink, (int)sx, (int)sy, q[0], q[1], q[2], q[3]);
         }
+        t_c = sceKernelGetSystemTimeLow();
+        pt_read += t_b - t_a;
+        pt_put += t_c - t_b;
     }
     free((void *)row);
     row = NULL;
+    pt_mark = sceKernelGetSystemTimeLow();
     png_read_end(png, NULL);
     png_destroy_read_struct(&png, &info, NULL);
+    pt_end = sceKernelGetSystemTimeLow() - pt_mark;
+    pt_mark = sceKernelGetSystemTimeLow();
     image_sink_finish(sink, pixels, outw, outh);
+    pt_finish = sceKernelGetSystemTimeLow() - pt_mark;
     free(sink);
     g_image_error[0] = 0;
+#define PNG_MS(v) (unsigned)((v) / 1000U), (unsigned)(((v) % 1000U) / 100U)
+    {
+        unsigned int total = sceKernelGetSystemTimeLow() - pt_start;
+        nh_diag("PNG stages %lux%lu depth=%d type=%d bytes=%lu -> %dx%d: "
+                "info=%u.%u init=%u.%u read_rows=%u.%u sink_put=%u.%u end=%u.%u finish=%u.%u total=%u.%u ms",
+                (unsigned long)w, (unsigned long)h, depth, type, (unsigned long)len,
+                outw ? *outw : 0, outh ? *outh : 0,
+                PNG_MS(pt_info), PNG_MS(pt_init), PNG_MS(pt_read), PNG_MS(pt_put),
+                PNG_MS(pt_end), PNG_MS(pt_finish), PNG_MS(total));
+    }
+#undef PNG_MS
     return 1;
 }
 
@@ -1538,18 +1495,11 @@ int image_load_memory(const unsigned char *data, size_t len,
                       int max_w, int max_h) {
     unsigned int t0 = nh_ms();
     int ok;
-    int batch_clock = g_image_batch_scope;
-    int owns_clock = !batch_clock;
-    ImageClockBoost clock;
-    memset(&clock, 0, sizeof(clock));
-    if (owns_clock) image_clock_boost_begin(&clock);
-    nh_diag("DECODE start type=%s bytes=%lu max=%dx%d cpu=%d bus=%d clock-scope=%s",
+    nh_diag("DECODE start type=%s bytes=%lu max=%dx%d cpu=%d bus=%d",
             image_detect_type(data, len), (unsigned long)len, max_w, max_h,
-            scePowerGetCpuClockFrequency(), scePowerGetBusClockFrequency(),
-            batch_clock ? "batch" : "single");
+            scePowerGetCpuClockFrequency(), scePowerGetBusClockFrequency());
     memprof_mark("image-decode-enter");
     ok = image_load_memory_impl(data, len, pixels, w, h, max_w, max_h);
-    if (owns_clock) image_clock_boost_end(&clock);
     if (ok) {
         nh_diag("DECODE ok in %ums -> %dx%d (%lu KB of pixels) exit-clock=%d/%d",
                 nh_ms() - t0, w ? *w : 0, h ? *h : 0,

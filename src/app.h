@@ -110,7 +110,6 @@ int font_width(int scale, const char *s);
 
 int image_load_fit(const char *path, uint32_t **pixels, int *w, int *h);
 int image_load_memory(const unsigned char *data, size_t len, uint32_t **pixels, int *w, int *h, int max_w, int max_h);
-void image_decode_batch_begin(void);
 /* Media Engine offload: start decoding on the ME (returns NULL when this is not an ME format, see
  * image_me_wanted(); the caller must not start a second job while one is in flight). `data` must
  * stay valid until image_async_poll() returns non-zero. poll: 0 pending,
@@ -123,7 +122,6 @@ typedef struct ImageAsync ImageAsync;
 int image_me_wanted(const unsigned char *data, size_t len, int max_w, int max_h);
 ImageAsync *image_async_begin(const unsigned char *data, size_t len, int max_w, int max_h);
 int image_async_poll(ImageAsync *a, uint32_t **pixels, int *w, int *h);
-void image_decode_batch_end(void);
 const char *image_detect_type(const unsigned char *data, size_t len);
 const char *image_last_error(void);
 void image_shutdown(void);

@@ -38,11 +38,16 @@
    opaque rows skip premultiply + un-premultiply (no per-tap and per-pixel
    divisions), only the touched output rows are visited. Output is identical
    to the old code (max diff 0 in `tests/pipeline_check.py`).
-6. **Clock boost verifies itself**: reads the clock back, tries the separate
-   CPU/bus setters, and logs once if 333 MHz is unreachable. If your log still
-   says `333 MHz NOT reached`, check the XMB *Power Save* setting - the
-   decoder is then running at 222 MHz and everything is ~1.5x slower than it
-   could be.
+6. **No clock boost.** The 333 MHz request is gone: the clock cannot be changed while WLAN is active,
+   so the app stays at 222/111 MHz and all timings in this document are for that clock.
+7. **PNG thumbnails are requested as `<name>.png.webp`** (decoded on the Media Engine); the original PNG is
+   the fallback on download or decode failure. `diag.log` prints `PNG stages ...` (header, sink init,
+   libpng row reads, resize sink, finish) for every CPU PNG decode.
+8. **Lanczos weight set-up in single precision** (`image_axis_init`, CPU resize sink). The weights were built
+   with double `sin()` (software on the PSP FPU): 1286 ms of a 1984 ms PNG preview (400x565 -> 193x272).
+   Now one `sinf()` per tap (sinc(x)*sinc(x/3) via sin(3a) = s*(3-4s^2)), computed once per tap and
+   normalised from a scratch array. Tap geometry is unchanged and every weight row still sums to 16384; weights
+   differ from the old ones by at most 2/16384 (535 of 74758 checked weights), i.e. at most a level in the output.
 
 ## What is verified and what is not
 
