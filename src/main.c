@@ -24,6 +24,7 @@ void nh_exit_app(void) {
     g_exit_started = 1;
     nh_diag("EXIT requested (HOME > Exit Game): shutting down");
     while (me_busy() && waited < 4000u) { sceKernelDelayThread(10000); waited += 10; }
+    http_warmup_stop(1);   /* the TLS warm-up thread owns sockets: stop it before the net stack goes */
     net_stop();
     image_shutdown();
     ui_shutdown();
@@ -79,6 +80,12 @@ static void conn_progress(int state, long secs) {
     ui_connect_status(g_conn_name, what, net_signal_percent(), secs);
 }
 
+/* The "Connected" splash stays up for SPLASH_US. connect_wifi() only stamps the moment it was drawn;
+ * main() does the CA bundle write, http_init() and the TLS warm-up inside that window and sleeps
+ * whatever is left of it, so the splash lasts the same 1.2 s but the time is no longer dead. */
+#define SPLASH_US 1200000u
+static unsigned int g_connected_us;
+
 static int connect_wifi(void) {
     static NetProfile profiles[NET_MAX_PROFILES];
     static char labels[NET_MAX_PROFILES][NET_NAME_MAX + 8];
@@ -117,7 +124,7 @@ static int connect_wifi(void) {
         if (connected) {
             memprof_mark("wifi-connected-ip-acquired");
             ui_connect_status(g_conn_name, "Connected", net_signal_percent(), 0);
-            sceKernelDelayThread(1200000);
+            g_connected_us = sceKernelGetSystemTimeLow();   /* main() holds the splash for the rest of 1.2 s */
             return 1;
         }
         if (!g_running) return -1;
@@ -464,6 +471,11 @@ int main(int argc, char **argv) {
     }
 
     memprof_mark("after-curl-global-and-easy-init");
+    http_warmup_start();   /* runs in the background from here: during the splash and the idle menu */
+    {
+        unsigned int spent = sceKernelGetSystemTimeLow() - g_connected_us;
+        if (spent < SPLASH_US) sceKernelDelayThread(SPLASH_US - spent);
+    }
     nh_diag("APP network up, entering main menu");
     normal_app();
 

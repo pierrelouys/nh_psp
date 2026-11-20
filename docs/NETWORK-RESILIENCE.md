@@ -66,7 +66,32 @@ the next launch starts from what worked, including IPs learned through system DN
   handshake. Not addressed here.
 - Per-request TLS cost beyond the CA parse: each request is still a fresh connection (`FRESH_CONNECT`/`FORBID_REUSE`),
   and parallel thumbnail workers each do a full ~1.1 s key exchange because they do not share a session cache.
-  Reusing one connection or session per host would be the next large speed-up.
+  Reusing one connection or session per host would be the next large speed-up. (Session sharing is now done, see below.)
+
+## Shared TLS sessions and warm-up
+
+Log of 2026-11-20: the first list opened 4 thumbnail workers at once; each did its own full handshake (~1.3 s of
+main-CPU key exchange, so they cannot overlap) and the batch took 13 s for 135 KB. Parallel connections stay (a
+single connection can be window-limited to a few KB/s, and decoding can start as soon as one image lands), so the
+fix is to make extra connections cheap rather than to have fewer:
+
+- `src/http.c` creates one `CURLSH` that shares **only** the TLS session cache (`CURL_LOCK_DATA_SSL_SESSION`) and
+  attaches it to `g_curl`, every worker handle and the warm-up handle (again after each `curl_easy_reset`). The first
+  full handshake with a host stores a session; every other handle then does a resumed handshake with no public-key
+  work. Connections and DNS are not shared, so each handle still owns its sockets. The lock callbacks use a PSP
+  semaphore and are recursive per thread.
+- `http_warmup_start()` (called from `main()` after `http_init()`) probes the three routes on the main thread, then
+  starts a low-priority thread that makes one cheap request each to `nhentai.net` (the popular-list URL),
+  `t.nhentai.net/` and `i.nhentai.net/`, in that order. It runs during the "Connected" splash (still 1.2 s; `main()`
+  now stamps the time in `connect_wifi()` and sleeps whatever is left after init) and while the menu sits idle. It
+  reports a route as good only on a 2xx, so a 404 on a root URL never marks an IP bad.
+- `http_warmup_stop()` waits for the thread (HOME exit cancels its transfer first); net reset and shutdown call it.
+- Log: `WARM host=... curl=0 http=... wall=...ms` once per host (curl=0 means the handshake completed).
+
+Open questions the next log answers: do these servers resume sessions at all (compare `tls_done` on the first list
+fetch, the first thumbnail batch and the first page open with the 1.3 s full-handshake figure), and how long do
+sessions live (a long idle menu may bring the full handshake back).
+
 
 ## How to check it worked
 

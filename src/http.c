@@ -108,6 +108,56 @@ static void log_net_pool(const char *why) {
 #define WORKER_SLOTS 8
 static CURL *g_worker_curl[WORKER_SLOTS];
 
+/* ---- Shared TLS session cache ------------------------------------------------
+ * Every easy handle (main, thumbnail workers, warm-up) is attached to one CURLSH that shares only
+ * the TLS session cache. A full handshake costs ~1.3 s of main-CPU public-key work; a resumed one
+ * does none, so once any handle has completed a handshake with a host, the others pay only the
+ * short resumed handshake, including parallel workers that open their own connections. The share
+ * keeps no connections and no DNS data, so each handle still owns its sockets. */
+static CURLSH *g_share;
+static SceUID g_share_sema = -1;
+static volatile SceUID g_share_owner;
+static int g_share_depth;
+
+static void share_lock_cb(CURL *h, curl_lock_data d, curl_lock_access a, void *u) {
+    SceUID me = sceKernelGetThreadId();
+    (void)h; (void)d; (void)a; (void)u;
+    if (g_share_owner == me) { g_share_depth++; return; }   /* recursive: same thread already holds it */
+    sceKernelWaitSema(g_share_sema, 1, NULL);
+    g_share_owner = me;
+    g_share_depth = 1;
+}
+static void share_unlock_cb(CURL *h, curl_lock_data d, void *u) {
+    (void)h; (void)d; (void)u;
+    if (--g_share_depth > 0) return;
+    g_share_depth = 0;
+    g_share_owner = 0;
+    sceKernelSignalSema(g_share_sema, 1);
+}
+/* Call after curl_easy_init() and again after every curl_easy_reset(). */
+static void attach_share(CURL *easy) {
+    if (g_share && easy) curl_easy_setopt(easy, CURLOPT_SHARE, g_share);
+}
+static void share_init(void) {
+    g_share = NULL;
+    g_share_sema = sceKernelCreateSema("nh_tls_share", 0, 1, 1, NULL);
+    if (g_share_sema < 0) return;
+    g_share = curl_share_init();
+    if (g_share &&
+        (curl_share_setopt(g_share, CURLSHOPT_LOCKFUNC, share_lock_cb) != CURLSHE_OK ||
+         curl_share_setopt(g_share, CURLSHOPT_UNLOCKFUNC, share_unlock_cb) != CURLSHE_OK ||
+         curl_share_setopt(g_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION) != CURLSHE_OK)) {
+        curl_share_cleanup(g_share);
+        g_share = NULL;
+    }
+    if (!g_share) { sceKernelDeleteSema(g_share_sema); g_share_sema = -1; }
+}
+static void warm_log_pending(void);
+static void share_cleanup(void) {      /* only after every easy handle is cleaned up */
+    if (g_share) { curl_share_cleanup(g_share); g_share = NULL; }
+    if (g_share_sema >= 0) { sceKernelDeleteSema(g_share_sema); g_share_sema = -1; }
+}
+
 int http_init(void) {
     g_error[0] = 0;
     memprof_mark("curl-init-enter");
@@ -122,12 +172,16 @@ int http_init(void) {
         return 0;
     }
     memprof_mark("curl-global-init-done");
+    share_init();
+    if (!g_share) nh_diag("HTTP: TLS session sharing unavailable; every connection does a full handshake");
     g_curl = curl_easy_init();
     if (!g_curl) {
         set_error("curl_easy_init failed");
+        share_cleanup();
         curl_global_cleanup();
         return 0;
     }
+    attach_share(g_curl);
     memprof_mark("curl-easy-handle-ready");
     return 1;
 }
@@ -137,12 +191,14 @@ int http_init(void) {
  * handle closing "its" descriptor would close somebody else's socket. */
 void http_drop_connections(void) {
     int i;
+    http_warmup_stop(0);   /* its handle is one of the slots cleaned up below */
     for (i = 0; i < WORKER_SLOTS; i++) {
         if (g_worker_curl[i]) { curl_easy_cleanup(g_worker_curl[i]); g_worker_curl[i] = NULL; }
     }
     if (g_curl) {
         curl_easy_cleanup(g_curl);
         g_curl = curl_easy_init();
+        attach_share(g_curl);   /* the shared session cache outlives the sockets: resumption still works */
         if (!g_curl) nh_diag("HTTP: curl_easy_init failed after dropping connections");
     }
     g_net_sockets_made = 0;
@@ -151,10 +207,12 @@ void http_drop_connections(void) {
 
 void http_shutdown(void) {
     int i;
+    http_warmup_stop(0);
     route_flush();
     for (i = 0; i < WORKER_SLOTS; i++) if (g_worker_curl[i]) { curl_easy_cleanup(g_worker_curl[i]); g_worker_curl[i] = NULL; }
     if (g_curl) curl_easy_cleanup(g_curl);
     g_curl = NULL;
+    share_cleanup();
     curl_global_cleanup();
 }
 
@@ -452,6 +510,7 @@ int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes,
     memset(errbuf, 0, sizeof(errbuf));
 
     curl_easy_reset(g_curl);
+    attach_share(g_curl);
     progress_begin(g_curl);
     struct curl_slist *psp_resolve = add_psp_resolve(url, fallback_now() ? route_peek_ip(fallback_host(url)) : NULL);
     if (psp_resolve) curl_easy_setopt(g_curl, CURLOPT_RESOLVE, psp_resolve);
@@ -568,6 +627,7 @@ int http_tls_probe(const char *url, int verify, HttpInfo *info) {
     memset(errbuf, 0, sizeof(errbuf));
 
     curl_easy_reset(g_curl);
+    attach_share(g_curl);
     struct curl_slist *psp_resolve = add_psp_resolve(url, fallback_now() ? route_peek_ip(fallback_host(url)) : NULL);
     if (psp_resolve) curl_easy_setopt(g_curl, CURLOPT_RESOLVE, psp_resolve);
     curl_easy_setopt(g_curl, CURLOPT_URL, url);
@@ -639,6 +699,7 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
     char errbuf[CURL_ERROR_SIZE]; memset(errbuf, 0, sizeof(errbuf));
 
     curl_easy_reset(g_curl);
+    attach_share(g_curl);
     progress_begin(g_curl);
     struct curl_slist *psp_resolve = add_psp_resolve(url, rt->system_dns ? NULL : rt->ip);
     if (psp_resolve) curl_easy_setopt(g_curl, CURLOPT_RESOLVE, psp_resolve);
@@ -754,6 +815,7 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
 
 int http_get_to_memory(const char *url, unsigned char **data, size_t *len, size_t max_bytes, long *status) {
     unsigned int t0 = nh_ms();
+    warm_log_pending();
     int h = route_host_index(url), ok = 0, attempts = 0;
     RouteIter it;
     Route r;
@@ -856,6 +918,7 @@ static int parallel_get_once(int slot, const char *url, unsigned char **data, si
     } else {
         easy = curl_easy_init();
     }
+    attach_share(easy);
     if (!easy) {
         if (error && error_cap) snprintf(error, error_cap, "curl_easy_init failed");
         return 0;
@@ -977,6 +1040,102 @@ int http_get_to_memory_threaded(const char *url, unsigned char **data, size_t *l
     if (!ok && local_code == (int)CURLE_FAILED_INIT && error && error_cap && !error[0])
         snprintf(error, error_cap, "No reachable route to the server");
     return ok;
+}
+
+/* ---- TLS warm-up ---------------------------------------------------------------
+ * http_warmup_start() runs while the "Connected" splash is on screen and the menu is idle. A
+ * low-priority thread makes one cheap request to each host (API, thumbnails, pages), in the order
+ * the app needs them. Its only purpose is the handshake: the session lands in the shared cache, so
+ * the first real request to each host, and every thumbnail worker, resumes it instead of doing a
+ * full ~1.3 s key exchange. Failures are ignored and never reported to the route logic unless the
+ * request really succeeded (a 404 on a root URL must not mark a good IP bad). The thread stays
+ * silent; results are logged from the main thread (warm_log_pending). */
+#define WARM_SLOT (WORKER_SLOTS - 1)     /* thumbnails use slots 0..MAX_GALLERIES-1 */
+#define WARM_HOSTS 3
+typedef struct { const char *name; const char *url; int host; } WarmTarget;
+static const WarmTarget g_warm_targets[WARM_HOSTS] = {
+    { "nhentai.net",   "https://nhentai.net/api/v2/galleries/popular", 0 },
+    { "t.nhentai.net", "https://t.nhentai.net/",                       2 },
+    { "i.nhentai.net", "https://i.nhentai.net/",                       1 },
+};
+static SceUID g_warm_tid = -1;
+static volatile int g_warm_done[WARM_HOSTS];
+static volatile int g_warm_curl[WARM_HOSTS];      /* CURLcode, or -1 = no route */
+static volatile long g_warm_http[WARM_HOSTS];
+static volatile unsigned g_warm_ms[WARM_HOSTS];
+static int g_warm_logged[WARM_HOSTS];
+
+static int warm_thread(SceSize args, void *argp) {
+    int i;
+    (void)args; (void)argp;
+    for (i = 0; i < WARM_HOSTS; i++) {
+        RouteIter it;
+        Route r;
+        unsigned char *d = NULL;
+        size_t n = 0;
+        long st = 0;
+        int cc = (int)CURLE_FAILED_INIT, ok = 0;
+        char err[96];
+        unsigned t0 = (unsigned)(sceKernelGetSystemTimeLow() / 1000u);
+        memset(&r, 0, sizeof(r));
+        err[0] = 0;
+        if (http_cancelled()) {
+            cc = (int)CURLE_ABORTED_BY_CALLBACK;
+        } else {
+            route_iter_begin(&it, g_warm_targets[i].host, 0);
+            if (route_iter_next(&it, &r)) {
+                ok = parallel_get_once(WARM_SLOT, g_warm_targets[i].url, &d, &n, 64u * 1024u, &st, &r,
+                                       &cc, err, sizeof(err));
+                if (ok) { free(d); route_report(g_warm_targets[i].host, &r, 1); }
+            } else {
+                cc = -1;
+            }
+        }
+        g_warm_curl[i] = cc;
+        g_warm_http[i] = st;
+        g_warm_ms[i] = (unsigned)(sceKernelGetSystemTimeLow() / 1000u) - t0;
+        g_warm_done[i] = 1;
+    }
+    return 0;
+}
+
+/* Main thread: log each finished warm-up request once. */
+static void warm_log_pending(void) {
+    int i;
+    for (i = 0; i < WARM_HOSTS; i++) {
+        if (g_warm_done[i] && !g_warm_logged[i]) {
+            g_warm_logged[i] = 1;
+            nh_diag("WARM host=%s curl=%d http=%ld wall=%ums (curl=0: handshake completed, session cached)",
+                    g_warm_targets[i].name, g_warm_curl[i], g_warm_http[i], g_warm_ms[i]);
+        }
+    }
+}
+
+void http_warmup_start(void) {
+    int i;
+    if (!g_curl || !g_share || g_warm_tid >= 0) return;
+    /* Route probes (one TCP round trip per host) and any DoH happen here, on the main thread. */
+    for (i = 0; i < WARM_HOSTS; i++) route_prepare(g_warm_targets[i].host);
+    g_warm_tid = sceKernelCreateThread("NH TLS warm-up", warm_thread, 40, 0x8000, PSP_THREAD_ATTR_USER, NULL);
+    if (g_warm_tid < 0) { nh_diag("WARM thread create failed 0x%08X", (unsigned)g_warm_tid); g_warm_tid = -1; return; }
+    if (sceKernelStartThread(g_warm_tid, 0, NULL) < 0) {
+        sceKernelDeleteThread(g_warm_tid);
+        g_warm_tid = -1;
+        nh_diag("WARM thread start failed");
+    }
+}
+
+/* Wait for the warm-up thread (it owns worker slot WARM_SLOT's handle and sockets, so it must be
+ * gone before those are closed or the network stack is stopped). abort_transfers: cancel its
+ * in-flight request first (HOME exit). Main thread only. */
+void http_warmup_stop(int abort_transfers) {
+    SceUInt timeout = 4000000u;
+    if (g_warm_tid < 0) return;
+    if (abort_transfers) g_cancel = 1;
+    if (sceKernelWaitThreadEnd(g_warm_tid, &timeout) < 0) sceKernelTerminateDeleteThread(g_warm_tid);
+    else sceKernelDeleteThread(g_warm_tid);
+    g_warm_tid = -1;
+    warm_log_pending();
 }
 
 void http_note_fallback_success(void) {

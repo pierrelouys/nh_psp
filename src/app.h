@@ -147,6 +147,8 @@ typedef struct {
 int http_init(void);
 void http_shutdown(void);
 void http_drop_connections(void);   /* close kept-alive connections; call before tearing the net stack down */
+void http_warmup_start(void);        /* main thread, after http_init(): prime TLS sessions for all three hosts in the background */
+void http_warmup_stop(int abort_transfers);   /* main thread: wait for (or, with abort_transfers, cancel) the warm-up thread */
 int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes, long timeout_sec, HttpInfo *info);
 int http_get_to_file(const char *url, const char *path, long *status);
 /* Largest list/cover thumbnail response accepted. Covers are sometimes served as large PNGs (one was
