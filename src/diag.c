@@ -64,6 +64,15 @@ void nh_diag_mem(const char *tag) {
         nh_diag("MEM %s malloc_free=unavailable", tag ? tag : "");
 }
 
+/* Free memory in the user partition, i.e. what is left outside the malloc heap block (the SDK sizes the
+ * heap as max-free minus 512 KB unless told otherwise). Thread stacks are carved from here, so a failing
+ * sceKernelCreateThread(0x80020190 = NO_MEMORY) shows up as a small max_block. Logged at worker launch,
+ * on a create failure and around the warm-up thread. Syscall-only: no allocation. */
+void nh_diag_part(const char *tag) {
+    nh_diag("PART %s total_free=%uKiB max_block=%uKiB", tag ? tag : "",
+            (unsigned)(sceKernelTotalFreeMemSize() / 1024u), (unsigned)(sceKernelMaxFreeMemSize() / 1024u));
+}
+
 void nh_diag_begin(void) {
     g_t0 = sceKernelGetSystemTimeWide();
     if (g_fp) { fclose(g_fp); g_fp = NULL; }

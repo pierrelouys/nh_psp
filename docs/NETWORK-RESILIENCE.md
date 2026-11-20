@@ -81,12 +81,41 @@ fix is to make extra connections cheap rather than to have fewer:
   work. Connections and DNS are not shared, so each handle still owns its sockets. The lock callbacks use a PSP
   semaphore and are recursive per thread.
 - `http_warmup_start()` (called from `main()` after `http_init()`) probes the three routes on the main thread, then
-  starts a low-priority thread that makes one cheap request each to `nhentai.net` (the popular-list URL),
-  `t.nhentai.net/` and `i.nhentai.net/`, in that order. It runs during the "Connected" splash (still 1.2 s; `main()`
-  now stamps the time in `connect_wifi()` and sleeps whatever is left after init) and while the menu sits idle. It
-  reports a route as good only on a 2xx, so a 404 on a root URL never marks an IP bad.
+  starts a low-priority thread that completes one TLS handshake with `nhentai.net`, `t.nhentai.net` and
+  `i.nhentai.net`, in that order. It runs during the "Connected" splash (still 1.2 s; `main()` now stamps the time in
+  `connect_wifi()` and sleeps whatever is left after init) and while the menu sits idle. A completed, verified
+  handshake teaches the route cache like any verified request.
+- The handshake uses `CURLOPT_CONNECT_ONLY` on a temporary handle (`warm_handshake()` in `http.c`): no request is
+  sent, so the server's answer for `/` cannot fail it, and the socket is closed at once. TLS options match
+  `parallel_get_once()` because the session-cache lookup matches on them.
 - `http_warmup_stop()` waits for the thread (HOME exit cancels its transfer first); net reset and shutdown call it.
-- Log: `WARM host=... curl=0 http=... wall=...ms` once per host (curl=0 means the handshake completed).
+- `http_warmup_reap()` deletes the thread as soon as it has ended (checked at the start of every
+  `http_get_to_memory()` and before the thumbnail workers launch). A returned thread keeps its 32 KB stack until it is
+  deleted, and the SDK leaves only 512 KB of user partition outside the malloc heap, so a lingering warm-up thread is
+  the suspected reason the 4th thumbnail worker failed with `0x80020190` (NO_MEMORY) in every batch of the 2026-11-20
+  run. `PART ...` log lines (`nh_diag_part()`: total and largest free block in the user partition) are written at
+  warm-up start, after the reap, at worker launch and on a worker create failure, to confirm or refute that.
+- Thumbnail workers use 16 KB stacks (`NH_THUMB_STACK` in `nh.c`); the last run logged ~6.5 KB used per worker.
+- Log: `WARM host=... via=<ip> <verdict> curl=N tls=Xms wall=Yms [err=...]` once per host. The verdict is computed
+  from the result (`handshake ok, session cached` only when curl=0); the old line printed that claim regardless.
+
+### Fix of 2026-11-20 (second log)
+
+`i.nhentai.net` was never warmed: the warm-up logged `curl=6 wall=2542ms`, and the first page then paid a full
+1310 ms handshake. 2542 ms is the 2.5 s probe window plus one RTT. The warm-up thread re-ran the TCP probe on its own
+(`route_iter_next` probes until a verified request has succeeded, and the main thread's probe result was not
+remembered), and with the other hosts' traffic running, a probe that missed its window sent the thread to the
+PSP's DNS, which fails in a thread (curl=6). This is the best fit to the numbers; the in-thread probe is silent, so
+the log could not show it directly. Changes:
+
+- `route.c` remembers the IP the main thread probed (`g_probed`) and skips the probe for that IP in workers and the
+  warm-up thread. A failed attempt clears it, and so does `route_reset_session()`. Thumbnail workers lose the same
+  redundant probe on the first batch.
+- The warm-up thread never uses the PSP's DNS; it skips the host instead (`curl=-2`).
+- The log now shows which IP was used and the TLS time.
+
+Not verified on a device. Check the next log: `WARM host=i.nhentai.net ... handshake ok` with `tls=` about 1300 ms,
+and the first `i.` page fetch showing `tls_done` near 150 ms instead of 1310 ms.
 
 Open questions the next log answers: do these servers resume sessions at all (compare `tls_done` on the first list
 fetch, the first thumbnail batch and the first page open with the 1.3 s full-handshake figure), and how long do

@@ -162,6 +162,11 @@ static void thumb_decode_finished(Gallery *g, ThumbDownloadJob *job, int ok, uns
 }
 
 
+/* Worker stack. Logged stack_free (high-water headroom) was 26248 of 32768 bytes, i.e. ~6.5 KB used, in
+ * every worker of the last run; 16 KB leaves ~9 KB spare. Raise it here if a PART/stack_free line ever shows
+ * a worker close to the limit (a full TLS handshake in a worker has not been measured). */
+#define NH_THUMB_STACK 0x4000
+
 static int thumb_download_worker(SceSize args, void *argp) {
     ThumbDownloadJob *job = NULL;
     unsigned int t0;
@@ -258,7 +263,9 @@ void nh_load_thumbs(Gallery *out,int count){
          * silent workers find a working candidate. */
         for (int i=0;i<count;i++) if (out[i].thumb_url[0]) { http_prepare_route(out[i].thumb_url); break; }
         http_set_activity("Downloading thumbnails in parallel");
-        nh_diag("THUMBS parallel launch count=%d stack=0x8000",count);
+        http_warmup_reap();   /* free the finished warm-up thread's stack before asking for more */
+        nh_diag("THUMBS parallel launch count=%d stack=0x%X",count,NH_THUMB_STACK);
+        nh_diag_part("thumbs launch");
         for (int i=0;i<count;i++) {
             char name[32];
             ThumbDownloadJob *job = &jobs[i];
@@ -270,9 +277,10 @@ void nh_load_thumbs(Gallery *out,int count){
             snprintf(job->url,sizeof(job->url),"%s",out[i].thumb_url);
             job->slot=i;
             snprintf(name,sizeof(name),"NH Thumb %d",i+1);
-            tids[i] = sceKernelCreateThread(name,thumb_download_worker,32,0x8000,PSP_THREAD_ATTR_USER,NULL);
+            tids[i] = sceKernelCreateThread(name,thumb_download_worker,32,NH_THUMB_STACK,PSP_THREAD_ATTR_USER,NULL);
             if (tids[i] < 0) {
                 nh_diag("THUMBS[%d] gallery=%d create failed rc=0x%08X; will run serially",i,out[i].id,(unsigned)tids[i]);
+                nh_diag_part("thumb create failed");
                 continue;
             }
             {

@@ -33,6 +33,7 @@ static char g_doh[NH_HOSTS][DOH_MAX][16];
 static unsigned char g_doh_n[NH_HOSTS];
 static unsigned char g_doh_done[NH_HOSTS];
 static volatile unsigned char g_sess_ok[NH_HOSTS];   /* verified request seen this session */
+static char g_probed[NH_HOSTS][16];                   /* IP a main-thread probe found reachable this session */
 static volatile unsigned char g_full[NH_HOSTS];      /* host needs the full CA store */
 static volatile int g_dirty;
 static char g_ca_core[256], g_ca_full[256];
@@ -263,11 +264,18 @@ int route_iter_next(RouteIter *it, Route *out) {
             if (seen || it->ntried >= ROUTE_MAX_TRIED) continue;
             snprintf(it->tried[it->ntried++], sizeof(it->tried[0]), "%s", ip);
         }
-        if (!g_sess_ok[h]) {
+        /* A probe is skipped when this session already proved the host (g_sess_ok) or when the main
+         * thread probed this very IP (g_probed). Workers and the warm-up thread used to repeat the
+         * probe while the network was busy; a probe that missed its 2.5 s window dropped the warm-up
+         * to the PSP's DNS, which fails inside a thread (i.nhentai.net: curl=6, wall=2542 ms). */
+        if (!g_sess_ok[h] && strcmp(g_probed[h], ip) != 0) {
             unsigned int t0 = nh_ms();
             int up = route_probe(ip, PROBE_MS);
-            if (it->main_thread) nh_diag("ROUTE probe host=%s ip=%s %s in %ums", settings_host(h), ip,
-                                         up ? "reachable" : "UNREACHABLE", nh_ms() - t0);
+            if (it->main_thread) {
+                nh_diag("ROUTE probe host=%s ip=%s %s in %ums", settings_host(h), ip,
+                        up ? "reachable" : "UNREACHABLE", nh_ms() - t0);
+                if (up) snprintf(g_probed[h], sizeof(g_probed[h]), "%s", ip);   /* main thread only writes */
+            }
             if (!up) continue;
         }
         snprintf(out->ip, sizeof(out->ip), "%s", ip);
@@ -278,7 +286,8 @@ int route_iter_next(RouteIter *it, Route *out) {
 
 /* Called after every attempt. A verified success teaches the cache. */
 void route_report(int h, const Route *r, int ok) {
-    if (h < 0 || h >= NH_HOSTS || !ok) return;
+    if (h < 0 || h >= NH_HOSTS) return;
+    if (!ok) { g_probed[h][0] = 0; return; }   /* a failed attempt: probe this host again next time */
     if (r->ip[0] && settings_valid_ip(r->ip) && strcmp(g_good[h], r->ip)) {
         snprintf(g_good[h], sizeof(g_good[h]), "%s", r->ip);
         g_dirty = 1;
@@ -290,7 +299,7 @@ void route_report(int h, const Route *r, int ok) {
 /* After net_full_reset(): the old reachability verdicts and the (possibly empty)
  * DoH answers were learned on a stack that no longer exists. Probe again. */
 void route_reset_session(void) {
-    for (int i = 0; i < NH_HOSTS; i++) { g_sess_ok[i] = 0; g_doh_done[i] = 0; g_doh_n[i] = 0; }
+    for (int i = 0; i < NH_HOSTS; i++) { g_sess_ok[i] = 0; g_probed[i][0] = 0; g_doh_done[i] = 0; g_doh_n[i] = 0; }
 }
 
 /* Main thread, before a batch of worker threads: settle DoH / reachability

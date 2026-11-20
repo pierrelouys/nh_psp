@@ -816,6 +816,7 @@ static int get_to_memory_once(const char *url, unsigned char **data, size_t *len
 int http_get_to_memory(const char *url, unsigned char **data, size_t *len, size_t max_bytes, long *status) {
     unsigned int t0 = nh_ms();
     warm_log_pending();
+    http_warmup_reap();
     int h = route_host_index(url), ok = 0, attempts = 0;
     RouteIter it;
     Route r;
@@ -1044,26 +1045,85 @@ int http_get_to_memory_threaded(const char *url, unsigned char **data, size_t *l
 
 /* ---- TLS warm-up ---------------------------------------------------------------
  * http_warmup_start() runs while the "Connected" splash is on screen and the menu is idle. A
- * low-priority thread makes one cheap request to each host (API, thumbnails, pages), in the order
- * the app needs them. Its only purpose is the handshake: the session lands in the shared cache, so
- * the first real request to each host, and every thumbnail worker, resumes it instead of doing a
- * full ~1.3 s key exchange. Failures are ignored and never reported to the route logic unless the
- * request really succeeded (a 404 on a root URL must not mark a good IP bad). The thread stays
- * silent; results are logged from the main thread (warm_log_pending). */
-#define WARM_SLOT (WORKER_SLOTS - 1)     /* thumbnails use slots 0..MAX_GALLERIES-1 */
+ * low-priority thread completes one TLS handshake with each host (API, thumbnails, pages), in the
+ * order the app needs them. Its only purpose is the handshake: the session lands in the shared
+ * cache, so the first real request to each host, and every thumbnail worker, resumes it instead of
+ * doing a full ~1.3 s key exchange (the log shows 139-159 ms resumed against 1310 ms full).
+ *
+ * It uses CURLOPT_CONNECT_ONLY: libcurl connects and finishes the TLS handshake, then stops. No
+ * request is sent, so what the server answers for "/" cannot make the warm-up fail, and nothing is
+ * downloaded. The handle is a temporary one (closed at once, so no socket is left open) with the
+ * same TLS options as parallel_get_once(), which is what the session-cache lookup matches on.
+ *
+ * The thread never falls back to the PSP's DNS and never repeats the reachability probe: the main
+ * thread already probed each IP in http_warmup_start() (route.c remembers it). If no pinned IP is
+ * available the host is skipped and its first real request pays the handshake as before.
+ * The thread stays silent; results are logged from the main thread (warm_log_pending). */
 #define WARM_HOSTS 3
-typedef struct { const char *name; const char *url; int host; } WarmTarget;
+typedef struct { const char *name; int host; } WarmTarget;
 static const WarmTarget g_warm_targets[WARM_HOSTS] = {
-    { "nhentai.net",   "https://nhentai.net/api/v2/galleries/popular", 0 },
-    { "t.nhentai.net", "https://t.nhentai.net/",                       2 },
-    { "i.nhentai.net", "https://i.nhentai.net/",                       1 },
+    { "nhentai.net",   0 },
+    { "t.nhentai.net", 2 },
+    { "i.nhentai.net", 1 },
 };
+#define WARM_NO_ROUTE   (-1)   /* g_warm_curl: no candidate IP */
+#define WARM_SKIPPED    (-2)   /* g_warm_curl: only the PSP's DNS was left; not used from a thread */
 static SceUID g_warm_tid = -1;
 static volatile int g_warm_done[WARM_HOSTS];
-static volatile int g_warm_curl[WARM_HOSTS];      /* CURLcode, or -1 = no route */
-static volatile long g_warm_http[WARM_HOSTS];
-static volatile unsigned g_warm_ms[WARM_HOSTS];
+static volatile int g_warm_curl[WARM_HOSTS];      /* CURLcode, or WARM_NO_ROUTE / WARM_SKIPPED */
+static volatile unsigned g_warm_ms[WARM_HOSTS];   /* whole attempt */
+static volatile unsigned g_warm_tls_ms[WARM_HOSTS]; /* time until the handshake finished (libcurl's appconnect) */
+static char g_warm_via[WARM_HOSTS][20];           /* IP used */
+static char g_warm_err[WARM_HOSTS][64];
 static int g_warm_logged[WARM_HOSTS];
+
+/* One TLS handshake, nothing else. Returns 1 if the handshake completed. Worker-thread safe. */
+static int warm_handshake(const char *host_name, const Route *rt, int *curl_code, unsigned *tls_ms,
+                          char *error, size_t error_cap) {
+    CURL *easy;
+    struct curl_slist *psp_resolve = NULL;
+    char url[64], errbuf[CURL_ERROR_SIZE];
+    CURLcode rc;
+    double appc = 0.0;
+    *curl_code = (int)CURLE_FAILED_INIT;
+    *tls_ms = 0;
+    if (error && error_cap) error[0] = 0;
+    memset(errbuf, 0, sizeof(errbuf));
+    easy = curl_easy_init();
+    if (!easy) { if (error && error_cap) snprintf(error, error_cap, "curl_easy_init failed"); return 0; }
+    attach_share(easy);
+    snprintf(url, sizeof(url), "https://%s/", host_name);
+    psp_resolve = add_psp_resolve(url, rt->ip);
+    if (psp_resolve) curl_easy_setopt(easy, CURLOPT_RESOLVE, psp_resolve);
+    curl_easy_setopt(easy, CURLOPT_URL, url);
+    curl_easy_setopt(easy, CURLOPT_CONNECT_ONLY, 1L);
+    curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(easy, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+    curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+    curl_easy_setopt(easy, CURLOPT_TCP_NODELAY, 1L);
+    curl_easy_setopt(easy, CURLOPT_SOCKOPTFUNCTION, sockopt_cb);
+    curl_easy_setopt(easy, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(easy, CURLOPT_XFERINFOFUNCTION, http_cancel_xferinfo_flag);   /* flag only: worker-safe */
+    curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, errbuf);
+    curl_easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(easy, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
+    curl_easy_setopt(easy, CURLOPT_CAPATH, NULL);
+    curl_easy_setopt(easy, CURLOPT_CAINFO, route_ca_path(rt->full_trust));
+    rc = curl_easy_perform(easy);
+    curl_easy_getinfo(easy, CURLINFO_APPCONNECT_TIME, &appc);
+    curl_easy_cleanup(easy);                   /* closes the socket */
+    if (psp_resolve) curl_slist_free_all(psp_resolve);
+    *curl_code = (int)rc;
+    *tls_ms = appc > 0.0 ? (unsigned)(appc * 1000.0 + 0.5) : 0u;
+    if (rc != CURLE_OK) {
+        if (error && error_cap)
+            snprintf(error, error_cap, "%s", rc == CURLE_ABORTED_BY_CALLBACK ? "Cancelled" : errbuf[0] ? errbuf : curl_easy_strerror(rc));
+        return 0;
+    }
+    return 1;
+}
 
 static int warm_thread(SceSize args, void *argp) {
     int i;
@@ -1071,42 +1131,53 @@ static int warm_thread(SceSize args, void *argp) {
     for (i = 0; i < WARM_HOSTS; i++) {
         RouteIter it;
         Route r;
-        unsigned char *d = NULL;
-        size_t n = 0;
-        long st = 0;
-        int cc = (int)CURLE_FAILED_INIT, ok = 0;
-        char err[96];
+        int cc = WARM_NO_ROUTE, ok = 0;
+        unsigned tls = 0;
         unsigned t0 = (unsigned)(sceKernelGetSystemTimeLow() / 1000u);
         memset(&r, 0, sizeof(r));
-        err[0] = 0;
+        g_warm_via[i][0] = 0;
+        g_warm_err[i][0] = 0;
         if (http_cancelled()) {
             cc = (int)CURLE_ABORTED_BY_CALLBACK;
         } else {
             route_iter_begin(&it, g_warm_targets[i].host, 0);
             if (route_iter_next(&it, &r)) {
-                ok = parallel_get_once(WARM_SLOT, g_warm_targets[i].url, &d, &n, 64u * 1024u, &st, &r,
-                                       &cc, err, sizeof(err));
-                if (ok) { free(d); route_report(g_warm_targets[i].host, &r, 1); }
-            } else {
-                cc = -1;
+                if (r.system_dns) {
+                    cc = WARM_SKIPPED;
+                    snprintf(g_warm_via[i], sizeof(g_warm_via[i]), "psp-dns");
+                } else {
+                    snprintf(g_warm_via[i], sizeof(g_warm_via[i]), "%s", r.ip);
+                    ok = warm_handshake(g_warm_targets[i].name, &r, &cc, &tls, g_warm_err[i], sizeof(g_warm_err[i]));
+                    /* a completed, verified handshake teaches the route cache like any verified request */
+                    if (ok) route_report(g_warm_targets[i].host, &r, 1);
+                    else if (cc != (int)CURLE_ABORTED_BY_CALLBACK) route_report(g_warm_targets[i].host, &r, 0);
+                }
             }
         }
         g_warm_curl[i] = cc;
-        g_warm_http[i] = st;
+        g_warm_tls_ms[i] = tls;
         g_warm_ms[i] = (unsigned)(sceKernelGetSystemTimeLow() / 1000u) - t0;
         g_warm_done[i] = 1;
     }
     return 0;
 }
 
-/* Main thread: log each finished warm-up request once. */
+/* Main thread: log each finished warm-up handshake once. The verdict is derived from the result
+ * (curl=0 and a non-zero TLS time), never printed as a fixed claim. */
 static void warm_log_pending(void) {
     int i;
     for (i = 0; i < WARM_HOSTS; i++) {
         if (g_warm_done[i] && !g_warm_logged[i]) {
+            int cc = g_warm_curl[i];
+            const char *verdict = cc == 0 ? "handshake ok, session cached"
+                                : cc == WARM_NO_ROUTE ? "NO handshake: no reachable pinned IP"
+                                : cc == WARM_SKIPPED ? "NO handshake: only PSP DNS left, skipped in thread"
+                                : cc == (int)CURLE_ABORTED_BY_CALLBACK ? "NO handshake: cancelled"
+                                : "NO handshake: failed";
             g_warm_logged[i] = 1;
-            nh_diag("WARM host=%s curl=%d http=%ld wall=%ums (curl=0: handshake completed, session cached)",
-                    g_warm_targets[i].name, g_warm_curl[i], g_warm_http[i], g_warm_ms[i]);
+            nh_diag("WARM host=%s via=%s %s curl=%d tls=%ums wall=%ums%s%s", g_warm_targets[i].name,
+                    g_warm_via[i][0] ? g_warm_via[i] : "-", verdict, cc, g_warm_tls_ms[i], g_warm_ms[i],
+                    g_warm_err[i][0] ? " err=" : "", g_warm_err[i]);
         }
     }
 }
@@ -1114,6 +1185,7 @@ static void warm_log_pending(void) {
 void http_warmup_start(void) {
     int i;
     if (!g_curl || !g_share || g_warm_tid >= 0) return;
+    nh_diag_part("warm-up before create");
     /* Route probes (one TCP round trip per host) and any DoH happen here, on the main thread. */
     for (i = 0; i < WARM_HOSTS; i++) route_prepare(g_warm_targets[i].host);
     g_warm_tid = sceKernelCreateThread("NH TLS warm-up", warm_thread, 40, 0x8000, PSP_THREAD_ATTR_USER, NULL);
@@ -1125,8 +1197,23 @@ void http_warmup_start(void) {
     }
 }
 
-/* Wait for the warm-up thread (it owns worker slot WARM_SLOT's handle and sockets, so it must be
- * gone before those are closed or the network stack is stopped). abort_transfers: cancel its
+/* Delete the warm-up thread once it has ended. The thread returns by itself after its three requests,
+ * but a returned thread keeps its 32 KB stack until it is deleted, and the user partition has only
+ * about 512 KB of room outside the malloc heap. Main thread only; cheap when there is nothing to do. */
+void http_warmup_reap(void) {
+    SceKernelThreadInfo ti;
+    if (g_warm_tid < 0) return;
+    memset(&ti, 0, sizeof(ti));
+    ti.size = sizeof(ti);
+    if (sceKernelReferThreadStatus(g_warm_tid, &ti) >= 0 && !(ti.status & PSP_THREAD_STOPPED)) return;
+    sceKernelDeleteThread(g_warm_tid);
+    g_warm_tid = -1;
+    warm_log_pending();
+    nh_diag_part("warm-up reaped");
+}
+
+/* Wait for the warm-up thread (it may hold a socket, so it must be gone before the network stack is
+ * stopped). abort_transfers: cancel its
  * in-flight request first (HOME exit). Main thread only. */
 void http_warmup_stop(int abort_transfers) {
     SceUInt timeout = 4000000u;

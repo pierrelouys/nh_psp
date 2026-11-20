@@ -148,6 +148,7 @@ int http_init(void);
 void http_shutdown(void);
 void http_drop_connections(void);   /* close kept-alive connections; call before tearing the net stack down */
 void http_warmup_start(void);        /* main thread, after http_init(): prime TLS sessions for all three hosts in the background */
+void http_warmup_reap(void);                  /* main thread: delete the warm-up thread as soon as it has ended, freeing its stack */
 void http_warmup_stop(int abort_transfers);   /* main thread: wait for (or, with abort_transfers, cancel) the warm-up thread */
 int http_get_to_file_ex(const char *url, const char *path, size_t max_bytes, long timeout_sec, HttpInfo *info);
 int http_get_to_file(const char *url, const char *path, long *status);
@@ -259,6 +260,7 @@ void nh_diag(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
  * break exception so it cannot go unnoticed. Every Media Engine failure ends here; there is no fallback. */
 void nh_fatal(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
 void nh_diag_mem(const char *tag);
+void nh_diag_part(const char *tag);   /* user-partition free memory (outside the malloc heap): thread stacks and sceNet come from here */
 void nh_diag_begin(void);   /* asks before removing; returns 1 if now a favorite */
 
 int reader_run(const Gallery *g);
