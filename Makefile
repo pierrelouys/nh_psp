@@ -12,8 +12,11 @@ MAKEFLAGS += -j$(NPROC)
 TARGET = nhpsp
 OBJS = src/main.o src/http.o src/nh.o src/json.o src/ui.o src/font.o src/naga10_data.o src/naga10_map.o src/reader.o src/image.o src/ca_bundle.o src/ca_core.o src/route.o src/webp_impl.o src/vp8fast.o src/imgscale.o src/jpegfast.o src/mecodec.o src/me_host.o src/paths.o src/net.o src/timefix.o src/favorites.o src/settings.o src/diag.o src/memprof.o src/memory.o src/search_history.o
 
+# Logging default for a fresh settings.txt: 1 = on, 0 = off (build.sh release passes 0).
+NH_LOG_DEFAULT ?= 1
+
 INCDIR = src
-CFLAGS = -O2 -G0 -Wall -Wextra -std=c99 -fno-strict-aliasing -fno-builtin-malloc -fno-builtin-realloc -fno-builtin-free -MMD -MP
+CFLAGS = -O2 -G0 -Wall -Wextra -std=c99 -fno-strict-aliasing -fno-builtin-malloc -fno-builtin-realloc -fno-builtin-free -MMD -MP -DNH_LOG_DEFAULT=$(NH_LOG_DEFAULT)
 LIBS = -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -ljpeg -lpng -lgif -lz -lm -lpspgu -lpspjpeg -lpsppower
 
 ifeq ($(PSPLINK),1)
@@ -22,7 +25,7 @@ BUILD_PRX = 1
 else
 EXTRA_TARGETS = EBOOT.PBP
 PSP_EBOOT_TITLE = NHPSP
-PSP_EBOOT_ICON = NULL
+PSP_EBOOT_ICON = ICON0.png
 PSP_EBOOT_PIC1 = NULL
 PSP_EBOOT_SND0 = NULL
 endif

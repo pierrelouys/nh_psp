@@ -1,6 +1,6 @@
 # Running NHPSP with PSPLink
 
-`tools/psplink/run.sh` builds the app as an unencrypted PRX, serves `dist/psplink/` to the PSP as `host0:/`
+`./build.sh psplink` builds the app as an unencrypted PRX and stages it; `tools/psplink/run.sh` serves `NH_PSP_PSPLINK_YYYYMMDD/` to the PSP as `host0:/`
 through `usbhostfs_pc`, and runs `ldstart host0:/nhpsp.prx` through `pspsh`. No Memory Stick copy, and the
 app's logs land on the PC while it runs.
 
@@ -27,7 +27,7 @@ Keep the terminal open (it is serving `host0:`). Press HOME on the PSP, then Ctr
 
 ## Where things go
 
-`dist/psplink/` is `host0:/`:
+`NH_PSP_PSPLINK_YYYYMMDD/` is `host0:/`:
 
 | File | What |
 | --- | --- |
@@ -38,7 +38,7 @@ Keep the terminal open (it is serving `host0:`). Press HOME on the PSP, then Ctr
 | `netstate.txt` | learned good IP per host and which hosts need the full CA store (see `docs/NETWORK-RESILIENCE.md`) |
 | `usbhostfs.log` | `usbhostfs_pc` output |
 
-`dist/` is git-ignored and never wiped by the script, so earlier logs survive.
+`NH_PSP_PSPLINK_*/` is git-ignored and never wiped by the script, so earlier logs survive.
 
 ## How it differs from the EBOOT
 
@@ -55,5 +55,5 @@ Keep the terminal open (it is serving `host0:`). Press HOME on the PSP, then Ctr
 PSPLink prints the fault address and module offset in the `pspsh` console. Resolve it with the staged ELF:
 
 ```sh
-psp-addr2line -f -e dist/psplink/nhpsp.elf 0x<offset>
+psp-addr2line -f -e NH_PSP_PSPLINK_YYYYMMDD/nhpsp.elf 0x<offset>
 ```

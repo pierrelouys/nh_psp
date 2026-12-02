@@ -1,49 +1,62 @@
 # NHPSP
 
-Standalone PSP manga reader using nHentai API, native PSP networking, WebP VP8 decoding, and an embedded Naga10 bitmap font.
+A nhentai client for the PSP. Browse popular and latest galleries, search, keep favorites and read, all on the console.
 
-## Navigation
+It is more than a gag because of how it handles images. All the decoding of lossy WebP and baseline JPEG runs on the PSP's **Media Engine**, the second core in the PSP that normally sits idle, courtesy of mcid's [Media Engine custom core](third_party/psp-media-engine-custom-core). The main CPU is free for the network and the UI while the ME decodes, resizes and colour-converts a page straight to its final pixels. Full-size pages load on a PSP-1000 without taking forever or running out of memory, and loading a page of thumbnails went from about 15 seconds in an early build to 2 to 3 seconds on average now (the author's own timings).
 
-At startup the app shows a menu with Popular galleries, Latest galleries, Search, Favorites, Settings, and Exit (Triangle never exits from this menu). Gallery lists display 4 items per page. L/R changes pages, X opens the selected gallery, and Square toggles the selected gallery as a favorite (saved locally as `favorites.txt` next to the app, nothing online). Triangle returns to the startup menu.
+It runs on a real PSP-1000.
 
-The latest-galleries endpoint is `https://nhentai.net/api/v2/galleries?page=%d&per_page=%d`; the popular browser uses the existing popular endpoint with the same pagination parameters.
+## Image decoding
 
-Popular galleries is a fixed list from a parameterless endpoint; the first 4 are shown, with no paging.
+| Format | Where | Decoder |
+|---|---|---|
+| Lossy WebP (no alpha) | Media Engine | `src/vp8fast.c` |
+| Baseline JPEG | Media Engine | `src/jpegfast.c`, with reduced-size decoding for thumbnails |
+| Progressive JPEG, PNG, GIF, lossless, alpha and animated WebP | Main CPU | libjpeg, libpng, giflib, tiny-webp |
 
-## Network fallback and settings
+- **WebP.** I never saw a PSP app decode WebP before, so Claude wrote one. `vp8fast.c` is a VP8 key-frame decoder that follows RFC 6386 and is structured after libwebp so it behaves on the PSP's small data cache. It was checked against libwebp's output. [tiny-webp](https://github.com/justus2510/tiny-webp) is the fallback for files it declines. See `docs/WEBP-SPEED.md`.
+- **Routing.** One job runs on the ME at a time. While it decodes one image, the CPU can decode another. Reader pages go to the ME while it is not measurably slower than the CPU. See `docs/ME-DECODE.md`.
+- **No fallback for the ME.** If the ME cannot start or a job fails, the app logs a fatal error and stops on purpose instead of limping on. The custom core needs custom firmware, and it writes `kcall.prx` next to the EBOOT on first use.
 
-Each request picks its destination in this order: the last IP that completed a verified request (learned, `netstate.txt`), the pinned IP from settings, fresh IPs from DNS-over-HTTPS (only if those are unreachable), and finally the PSP's own DNS. TLS always verifies the real hostname, so an IP is only a routing hint. Certificates are checked against a small core CA store first and, if a chain is not anchored there, once more against the full bundle (the host is then remembered). See `docs/NETWORK-RESILIENCE.md`. Settings (`settings.txt` next to the app) can force pinned IPs only (never use the PSP's DNS), edit the three pinned IPs (nhentai.net, i., t.; defaults are the previous hardcoded values), and turn logging on/off. Removing a favorite asks for confirmation.
+## Using it
 
-## Diagnostics
+The start menu has Popular, Latest, Search, Favorites, Settings and Exit. Galleries are listed four to a page.
 
-With Logging on, `diag.log` (next to the app, rewritten each run) is a timeline: every line is stamped in ms since launch. It records Wi-Fi state changes, each screen shown, every HTTP attempt (DNS / TCP / TLS / first-byte / transfer times, chunk gaps, signal, errors), fallback decisions, JSON parse times, thumbnail download vs decode, image decode time and heap. `errors.log` is unchanged.
+| Where | Buttons |
+|---|---|
+| Lists | L/R page, Cross open, Square toggle favorite, Triangle back |
+| Reader | L/R previous/next page, Cross load the full-size page, hold Square with Up/Down to zoom (Left/Right in Tate mode), D-pad or analog to pan, Triangle back |
 
-## Current image behavior
+The reader shows the page thumbnail first, fitted to the screen. Cross requests the full-size page, which replaces the thumbnail once decoded. Favorites are saved locally in `favorites.txt`. Search input is a Danzeff-style keyboard by default, or the Sony on-screen keyboard if you pick it in Settings. Settings also has Tate mode, thumbnail loading, scroll speed, logging and the network options.
 
-For every page the app reads the image type from the gallery API: `images.pages[].t` when present, or the extension of `pages[].path` in responses that expose the page list at the top level. The requested extension is tried first. If that request fails, the app falls back to JPG and then WebP. Fallbacks are intentionally retained.
+## Network
 
-The reader initially displays the page thumbnail, automatically scaled to fit the active screen orientation. Press **Cross** to request the full-size page. When the full-size image is successfully decoded and is larger than the thumbnail, it replaces the thumbnail and is also fitted to the screen. The displayed percentage is relative to the source image: **100%** means native 1:1 pixels, while the fit percentage varies with the image dimensions and Tate mode.
+Requests use libcurl with mbed TLS. For each request the app tries the last IP that completed a verified request, then the pinned IP from Settings, then fresh IPs from DNS-over-HTTPS, and last the PSP's own DNS. TLS always verifies the real hostname, so an IP is only a routing hint. Settings can force pinned IPs only. See `docs/NETWORK-RESILIENCE.md`.
 
-**L/R** previous/next page, **Cross** load full-size, hold **Square** with **UP/DOWN** to zoom (use LEFT/RIGHT in Tate mode), D-pad/analog to pan, **Triangle** back.
+## Files next to the app
 
-## WebP decoding speed
+`settings.txt`, `favorites.txt`, `netstate.txt`, `cache/`, the CA store files and `kcall.prx` are written next to `EBOOT.PBP`. With logging on, `nhpsp.log` there is a timeline in milliseconds since launch: Wi-Fi state, screens, every request with its timings, thumbnail download and decode, and heap.
 
-Lossy WebP is decoded by `src/vp8fast.c` (PSP-tuned, bit-exact with libwebp) straight to YUV and resized as planes; tiny-webp is the fallback. See `docs/WEBP-SPEED.md`.
+## Building
 
-## Media Engine decoding
+Needs the [pspdev](https://pspdev.github.io/) toolchain, `cmake` and `xxd` for the Media Engine library, and `curl` the first time, to fetch `tiny_webp.h`.
 
-Optional (custom firmware): WebP and JPEG can be decoded on the Media Engine while the CPU decodes another image. See `docs/ME-DECODE.md`.
+```sh
+./build.sh            # EBOOT.PBP in the repo root
+./build.sh release    # EBOOT.PBP with logging off by default, packaged as NH_PSP_YYYYMMDD/
+./build.sh all        # logging on, packaged, then the PSPLink PRX staged and run
+./build.sh psplink    # stage the PSPLink folder without launching
+./build.sh clean
+```
 
-## Build
+The release folder is flat: `EBOOT.PBP`, a README, `LICENSE` and `THIRD_PARTY_NOTICES.md`. Copy it to `ms0:/PSP/GAME/`. Release only changes the logging default for a fresh `settings.txt`; an existing one keeps its value. The app has no data folder to ship, since the CA bundle and font are compiled in.
 
-`make` builds `EBOOT.PBP` (needs PSPDEV). The GitHub Actions workflow does the same and packages the Memory Stick layout.
-
-## Development with PSPLink
-
-`tools/psplink/run.sh` builds the app as a PSPLink PRX, launches it over USB and follows `errors.log` on the PC. See [docs/psplink.md](docs/psplink.md).
+The PRX is for PSPLink only. It is linked from the same objects as the EBOOT, so nothing is compiled twice, and staged as `nhpsp.prx` and `nhpsp.elf` in `NH_PSP_PSPLINK_YYYYMMDD/` at the repo root, never in the release. See `docs/psplink.md`. The Makefile can also be run directly (`make`, `make PSPLINK=1`, `make ME_DECODE=0`).
 
 ## Layout
 
-- `src/`, `third_party/`, `Makefile` - the app.
-- `tools/` - development tooling that is not part of the app (PSPLink workflow, WSL2 USB helpers).
-- `docs/` - notes, test plan and PSPLink guide.
+`src/` the app, `third_party/` the Media Engine core, `tools/` PSPLink scripts and the release files, `docs/` notes.
+
+## Credits
+
+The Media Engine custom core is by mcid (m-c/d). The fallback WebP decoder is [justus2510/tiny-webp](https://github.com/justus2510/tiny-webp). The search keyboard adapts [Danzeff](https://github.com/PSP-Archive/Danzeff), and the font tables come from GBFileSelecter004. See `LICENSE` and `docs/third-party.md`.

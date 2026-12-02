@@ -9,11 +9,13 @@ PARAM.SFO
 third_party/tiny_webp.h
 third_party/tiny-webp-src/
 
-# PSPLink runs: staged PRX/ELF plus logs, cache and cacert.pem pulled over host0:
-dist/
-
 *.d
 
 # per-device user query history
 search_history.txt
 src/build_stamp.h
+
+# release and PSPLink folders, build flag stamp
+NH_PSP_[0-9]*/
+NH_PSP_PSPLINK_[0-9]*/
+.nh_log_default

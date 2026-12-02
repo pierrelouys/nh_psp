@@ -1,6 +1,10 @@
 /* User settings, stored as key=value lines in <data dir>/settings.txt. */
 #include "app.h"
 
+#ifndef NH_LOG_DEFAULT
+#define NH_LOG_DEFAULT 1
+#endif
+
 static const char *HOST[3] = {"nhentai.net", "i.nhentai.net", "t.nhentai.net"};
 static const char *DEF[3]  = {"104.26.5.188", "213.152.165.54", "213.152.165.53"};
 
@@ -8,7 +12,7 @@ static struct { int force, logging, show_free_memory, tate_mode; int load_thumbn
 static int g_loaded;
 
 static void defaults(void) {
-    S.force = 0; S.logging = 1; S.show_free_memory = 1; S.tate_mode = 0;
+    S.force = 0; S.logging = NH_LOG_DEFAULT; S.show_free_memory = 1; S.tate_mode = 0;
     S.load_thumbnails = 1; S.search_input = 0; S.reader_scroll_speed = 5;
     for (int i = 0; i < 3; i++) snprintf(S.ip[i], sizeof(S.ip[i]), "%s", DEF[i]);
 }
