@@ -10,12 +10,13 @@ decoder for files the app's own decoder declines. It is fetched at build time an
 Its licence is not recorded here.
 
 ## Danzeff keyboard
-The optional search keyboard adapts the character map and controller behaviour from
-https://github.com/PSP-Archive/Danzeff. Its display is rewritten to use the app's font; none of the original
+The optional search keyboard adapts the character map and controller behaviour from Danzeff by Dave Leaver
+("danzel"), archived at https://github.com/PSP-Archive/Danzeff. Its display is rewritten to use the app's font; none of the original
 keyboard images are used. Its licence is not recorded here.
 
 ## Font
-The embedded Naga10 bitmap font tables and Unicode map come from the GBFileSelecter004 PSP homebrew reference.
+The embedded Naga10 bitmap font tables and Unicode map come from GBFileSelecter004, from
+https://mobilehackerz.jp/contents/Software/PSP/Others.
 Its licence is not recorded here.
 
 ## VP8 decoder

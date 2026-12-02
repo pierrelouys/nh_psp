@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # NHPSP build script (plain make; the Media Engine core's CMake build is run by the Makefile).
 #
-#   ./build.sh            build EBOOT.PBP only                                  -> EBOOT.PBP
-#   ./build.sh release    build EBOOT.PBP with logging off by default and package NH_PSP_YYYYMMDD/
-#   ./build.sh all        build with logging on by default, package the release folder, then link the
+#   bash build.sh            build EBOOT.PBP only                                  -> EBOOT.PBP
+#   bash build.sh release    build EBOOT.PBP with logging off by default and package NH_PSP_YYYYMMDD/
+#   bash build.sh all        build with logging on by default, package the release folder, then link the
 #                         PSPLink PRX (same objects, link step only), stage NH_PSP_PSPLINK_YYYYMMDD/
 #                         and run it through PSPLink
-#   ./build.sh psplink    build and stage NH_PSP_PSPLINK_YYYYMMDD/ without launching
-#   ./build.sh clean      remove build output, the release folder and the PSPLink folder
+#   bash build.sh psplink    build and stage NH_PSP_PSPLINK_YYYYMMDD/ without launching
+#   bash build.sh clean      remove build output, the release folder and the PSPLink folder
 #
 # The release folder is flat: EBOOT.PBP, README.md, LICENSE, THIRD_PARTY_NOTICES.md.
 # The PRX is for PSPLink only; it is staged in NH_PSP_PSPLINK_YYYYMMDD/ and never goes in the release.

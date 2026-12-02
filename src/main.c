@@ -26,7 +26,6 @@ void nh_exit_app(void) {
     while (me_busy() && waited < 4000u) { sceKernelDelayThread(10000); waited += 10; }
     http_warmup_stop(1);   /* the TLS warm-up thread owns sockets: stop it before the net stack goes */
     net_stop();
-    image_shutdown();
     ui_shutdown();
     memprof_end();
     sceKernelExitGame();
@@ -484,7 +483,6 @@ int main(int argc, char **argv) {
     memprof_mark("after-http-shutdown");
     net_stop();
     memprof_mark("after-network-shutdown");
-    image_shutdown();
     ui_shutdown();
     memprof_end();
     sceKernelExitGame();

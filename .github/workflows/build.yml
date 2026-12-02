@@ -33,7 +33,7 @@ jobs:
           command -v cmake >/dev/null 2>&1 || (apk add --no-cache cmake || apt-get install -y cmake)
           command -v xxd >/dev/null 2>&1 || (apk add --no-cache xxd || apt-get install -y xxd) || true
 
-      - name: Build (Media Engine decode; a failure here fails the job, there is no CPU-only fallback)
+      - name: Build (needs the Media Engine core; there is no CPU-only build)
         run: make clean && make -j2
 
       - name: Package Memory Stick layout
@@ -41,7 +41,7 @@ jobs:
           rm -rf artifact
           mkdir -p artifact/PSP/GAME/NHPSP
           cp EBOOT.PBP artifact/PSP/GAME/NHPSP/EBOOT.PBP
-          cp README.md docs/TEST_PLAN.md artifact/
+          cp README.md artifact/
 
       - name: Build PSPLink PRX (compile check)
         run: make PSPLINK=1 -j2 && test -s nhpsp-psplink.prx

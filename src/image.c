@@ -7,8 +7,6 @@
 #include <setjmp.h>
 #include <math.h>
 #include <psppower.h>
-#include <pspjpeg.h>
-#include <psputility_avmodules.h>
 #include "../third_party/tiny_webp.h"
 #include "vp8fast.h"
 #include "imgscale.h"
@@ -56,78 +54,6 @@ static void image_report_activity(const char *text) {
     http_set_activity(text);
 }
 
-static int g_psp_jpeg_module_loaded;
-static int g_psp_jpeg_initialized;
-
-/* sceJpeg is the firmware JPEG decoder backed by the PSP Media Engine. It
- * accepts 4:2:0 baseline JPEG. The application selects this route explicitly
- * from the JPEG SOF sampling factors; a failure after selection is reported
- * as a decode error, never hidden by retrying a different decoder. */
-static int image_psp_jpeg_init(void) {
-    int rc;
-    if (g_psp_jpeg_initialized) return 1;
-    if (!g_psp_jpeg_module_loaded) {
-        rc = sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
-        if (rc < 0) {
-            image_set_error("Media Engine AVCODEC module load failed: 0x%08X", (unsigned int)rc);
-            return 0;
-        }
-        g_psp_jpeg_module_loaded = 1;
-    }
-    rc = sceJpegInitMJpeg();
-    if (rc < 0) {
-        image_set_error("Media Engine JPEG init failed: 0x%08X", (unsigned int)rc);
-        return 0;
-    }
-    g_psp_jpeg_initialized = 1;
-    return 1;
-}
-
-/* Return 1 only for baseline, three-component YCbCr 4:2:0 JPEGs supported by
- * sceJpegDecodeMJpeg. Unsupported sampling/progressive JPEGs remain on the
- * regular libjpeg path; supported files never silently drop back on errors. */
-static int image_jpeg_420_info(const unsigned char *data, size_t len,
-                               int *width, int *height) {
-    size_t pos = 2;
-    if (!data || len < 4 || data[0] != 0xFF || data[1] != 0xD8) return 0;
-    while (pos + 4 <= len) {
-        unsigned int marker;
-        size_t seglen;
-        while (pos < len && data[pos] != 0xFF) ++pos;
-        while (pos < len && data[pos] == 0xFF) ++pos;
-        if (pos >= len) break;
-        marker = data[pos++];
-        if (marker == 0xD9 || marker == 0xDA) break;
-        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
-        if (pos + 2 > len) break;
-        seglen = ((size_t)data[pos] << 8) | data[pos + 1];
-        if (seglen < 2 || seglen > len - pos) break;
-        if (marker == 0xC0) {
-            const unsigned char *sof = data + pos + 2;
-            unsigned int components;
-            int h, w;
-            if (seglen < 8) return 0;
-            h = ((int)sof[1] << 8) | sof[2];
-            w = ((int)sof[3] << 8) | sof[4];
-            components = sof[5];
-            if (components != 3 || seglen < (size_t)(8 + 3 * components)) return 0;
-            /* Sampling factors, not component labels, identify the 4:2:0
-             * Y/Cb/Cr layout; JPEG component IDs are not fixed by the format. */
-            if (sof[7] != 0x22 || sof[10] != 0x11 || sof[13] != 0x11) return 0;
-            if (w <= 0 || h <= 0) return 0;
-            if (width) *width = w;
-            if (height) *height = h;
-            return 1;
-        }
-        /* Other SOF markers include progressive/non-baseline variants. */
-        if (marker >= 0xC1 && marker <= 0xCF &&
-            marker != 0xC4 && marker != 0xC8 && marker != 0xCC)
-            return 0;
-        pos += seglen;
-    }
-    return 0;
-}
-
 /* The PSP framebuffer's packed image convention used by this app is
  * AABBGGRR (little-endian bytes R,G,B,A). */
 static uint32_t image_pack_pixel(unsigned int r, unsigned int g,
@@ -145,19 +71,6 @@ static void image_set_error(const char *fmt, ...) {
 
 const char *image_last_error(void) {
     return g_image_error[0] ? g_image_error : "none";
-}
-
-void image_shutdown(void) {
-    if (g_psp_jpeg_initialized) {
-        int rc = sceJpegFinishMJpeg();
-        if (rc < 0) nh_diag("JPEG Media Engine finish failed: 0x%08X", (unsigned int)rc);
-        g_psp_jpeg_initialized = 0;
-    }
-    if (g_psp_jpeg_module_loaded) {
-        int rc = sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
-        if (rc < 0) nh_diag("AVCODEC module unload failed: 0x%08X", (unsigned int)rc);
-        g_psp_jpeg_module_loaded = 0;
-    }
 }
 
 const char *image_detect_type(const unsigned char *data, size_t len) {
@@ -557,74 +470,6 @@ static void image_sink_dispose(ImageSink *sink) {
     image_axis_dispose(&sink->y_axis);
     free(sink->pixels);
     memset(sink, 0, sizeof(*sink));
-}
-
-static int load_psp_jpeg_420_thumb(const unsigned char *data, size_t len,
-                                   uint32_t **pixels, int *outw, int *outh,
-                                   int max_w, int max_h) {
-    int width = 0, height = 0, rc, created = 0;
-    size_t rgba_bytes;
-    unsigned char *rgba = NULL;
-    ImageSink sink;
-    int result = 0;
-
-    if (!image_jpeg_420_info(data, len, &width, &height)) return 0;
-    if (!image_psp_jpeg_init()) return -1;
-    rgba_bytes = (size_t)width * (size_t)height * 4U;
-    rgba = (unsigned char *)malloc(rgba_bytes);
-    if (!rgba) {
-        image_set_error("Media Engine JPEG output allocation failed (%lu bytes)",
-                        (unsigned long)rgba_bytes);
-        return -1;
-    }
-    rc = sceJpegCreateMJpeg(width, height);
-    if (rc < 0) {
-        image_set_error("Media Engine JPEG context create failed: 0x%08X", (unsigned int)rc);
-        goto done;
-    }
-    created = 1;
-    image_report_activity("Media Engine JPEG decode");
-    rc = sceJpegDecodeMJpeg((u8 *)data, (SceSize)len, rgba, 0);
-    if (rc < 0) {
-        image_set_error("Media Engine JPEG decode failed: 0x%08X", (unsigned int)rc);
-        goto done;
-    }
-    if (((unsigned int)rc >> 16) != (unsigned int)width ||
-        ((unsigned int)rc & 0xFFFFU) != (unsigned int)height) {
-        image_set_error("Media Engine JPEG dimensions mismatch: %dx%d != %dx%d",
-                        (int)((unsigned int)rc >> 16), (int)((unsigned int)rc & 0xFFFFU),
-                        width, height);
-        goto done;
-    }
-
-    image_report_activity("Resizing thumbnail");
-    memset(&sink, 0, sizeof(sink));
-    if (!image_sink_init(&sink, width, height, max_w, max_h)) goto done;
-    for (int y = 0; y < height; ++y) {
-        const unsigned char *row = rgba + (size_t)y * (size_t)width * 4U;
-        for (int x = 0; x < width; ++x) {
-            const unsigned char *q = row + (size_t)x * 4U;
-            image_sink_put(&sink, x, y, q[0], q[1], q[2], q[3]);
-        }
-    }
-    result = image_sink_finish(&sink, pixels, outw, outh);
-    image_sink_dispose(&sink);
-    if (result) g_image_error[0] = 0;
-
-done:
-    if (created) {
-        int delete_rc = sceJpegDeleteMJpeg();
-        if (delete_rc < 0 && result) {
-            if (pixels && *pixels) { free(*pixels); *pixels = NULL; }
-            if (outw) *outw = 0;
-            if (outh) *outh = 0;
-            image_set_error("Media Engine JPEG context delete failed: 0x%08X",
-                            (unsigned int)delete_rc);
-            result = 0;
-        }
-    }
-    free(rgba);
-    return result ? 1 : -1;
 }
 
 static jmp_buf g_jpeg_jmp;
@@ -1330,7 +1175,7 @@ static int image_me_plan(const unsigned char *data, size_t len, int max_w, int m
 int image_me_wanted(const unsigned char *data, size_t len, int max_w, int max_h) {
     MeProbe probe;
     int tw, th, opt;
-    if (!data || !len || !me_active()) return 0;
+    if (!data || !len) return 0;
     return image_me_plan(data, len, max_w, max_h, &probe, &tw, &th, &opt);
 }
 
@@ -1340,7 +1185,7 @@ ImageAsync *image_async_begin(const unsigned char *data, size_t len, int max_w, 
     ImageAsync *a;
     MeTicket *t;
     if (!data || !len) return NULL;
-    if (!me_active() || me_busy()) return NULL;
+    if (me_busy()) return NULL;
     if (!image_me_plan(data, len, max_w, max_h, &probe, &tw, &th, &opt)) return NULL;
     t = me_job_begin(&probe, data, len, tw, th, opt);
     if (!t) {
@@ -1412,38 +1257,6 @@ static int image_try_me_sync(const unsigned char *data, size_t len, uint32_t **p
     return r > 0 ? 1 : -1;
 }
 
-/* One-line description of a JPEG's structure, logged when the firmware
- * (sceJpeg) decoder rejects a file so the cause can be identified from logs. */
-static void image_jpeg_diag(const unsigned char *data, size_t len) {
-    size_t pos = 2;
-    int sof = -1, w = 0, h = 0, nc = 0, dri = 0, dqt = 0, dht = 0, app = 0;
-    unsigned int samp[3] = {0, 0, 0};
-    while (pos + 4 <= len) {
-        unsigned int marker;
-        size_t seg;
-        while (pos < len && data[pos] != 0xFF) ++pos;
-        while (pos < len && data[pos] == 0xFF) ++pos;
-        if (pos >= len) break;
-        marker = data[pos++];
-        if (marker == 0xD9 || marker == 0xDA) break;
-        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
-        if (pos + 2 > len) break;
-        seg = ((size_t)data[pos] << 8) | data[pos + 1];
-        if (seg < 2 || seg > len - pos) break;
-        if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC && seg >= 8) {
-            const unsigned char *p = data + pos + 2;
-            sof = (int)marker; h = (p[1] << 8) | p[2]; w = (p[3] << 8) | p[4]; nc = p[5];
-            for (int i = 0; i < nc && i < 3 && seg >= (size_t)(8 + 3 * (i + 1)); ++i) samp[i] = p[7 + 3 * i];
-        } else if (marker == 0xDD && seg >= 4) dri = (data[pos + 2] << 8) | data[pos + 3];
-        else if (marker == 0xDB) ++dqt;
-        else if (marker == 0xC4) ++dht;
-        else if (marker >= 0xE0 && marker <= 0xEF) ++app;
-        pos += seg;
-    }
-    nh_diag("JPEG structure: bytes=%lu SOF=0x%02X %dx%d comps=%d sampling=%02X/%02X/%02X restart=%d DQT=%d DHT=%d APPn=%d",
-            (unsigned long)len, sof < 0 ? 0 : sof, w, h, nc, samp[0], samp[1], samp[2], dri, dqt, dht, app);
-}
-
 static int image_load_memory_impl(const unsigned char *data, size_t len,
                                   uint32_t **pixels, int *w, int *h,
                                   int max_w, int max_h) {
@@ -1460,18 +1273,6 @@ static int image_load_memory_impl(const unsigned char *data, size_t len,
         if (me != 0) return me > 0;
     }
     if (len >= 2 && data[0] == 0xFF && data[1] == 0xD8) {
-        /* The firmware's sceJpeg shares the Media Engine with the custom core
-         * and stops working once the core has taken it over. */
-        if (!me_active() && max_w > 0 && max_h > 0 && max_w <= 128 && max_h <= 128) {
-            int me_result = load_psp_jpeg_420_thumb(data, len, pixels, w, h, max_w, max_h);
-            if (me_result > 0) return 1;
-            if (me_result < 0) {
-                /* Seen in the field: 0x80650020 on ordinary thumbnails. Describe the file. */
-                nh_diag("sceJpeg failed: %s", image_last_error());
-                image_jpeg_diag(data, len);
-                return 0;
-            }
-        }
         image_report_activity("Decoding JPEG (CPU)");
         image_set_error("JPEG decoder failed");
         return load_jpeg_mem(data, len, pixels, w, h, max_w, max_h);

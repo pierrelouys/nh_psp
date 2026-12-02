@@ -1,6 +1,6 @@
 # Running NHPSP with PSPLink
 
-`./build.sh psplink` builds the app as an unencrypted PRX and stages it; `tools/psplink/run.sh` serves `NH_PSP_PSPLINK_YYYYMMDD/` to the PSP as `host0:/`
+`bash build.sh psplink` builds the app as an unencrypted PRX and stages it; `bash tools/psplink/run.sh` serves `NH_PSP_PSPLINK_YYYYMMDD/` to the PSP as `host0:/`
 through `usbhostfs_pc`, and runs `ldstart host0:/nhpsp.prx` through `pspsh`. No Memory Stick copy, and the
 app's logs land on the PC while it runs.
 
@@ -17,9 +17,9 @@ app's logs land on the PC while it runs.
 ## Use
 
 ```sh
-tools/psplink/run.sh                # build, launch, follow errors.log
-tools/psplink/run.sh --build-only   # build and stage only
-PSPLINK_PORT=10000 JOBS=2 USBHOSTFS_SUDO=0 tools/psplink/run.sh
+bash tools/psplink/run.sh                # build, launch, follow errors.log
+bash tools/psplink/run.sh --build-only   # build and stage only
+PSPLINK_PORT=10000 JOBS=2 USBHOSTFS_SUDO=0 bash tools/psplink/run.sh
 ```
 
 Keep the terminal open (it is serving `host0:`). Press HOME on the PSP, then Ctrl-C. A live shell:
@@ -35,7 +35,7 @@ Keep the terminal open (it is serving `host0:`). Press HOME on the PSP, then Ctr
 | `errors.log` | the app's log (appended across runs) |
 | `cache/` | `curl-trace.log`, `tls-probe.log` |
 | `cacert_core.pem`, `cacert.pem` | CA stores the app writes at startup: the small core store every connection loads, and the full bundle used only on fallback |
-| `netstate.txt` | learned good IP per host and which hosts need the full CA store (see `docs/NETWORK-RESILIENCE.md`) |
+| `netstate.txt` | learned good IP per host and which hosts need the full CA store (see `docs/CHANGELOG.md`) |
 | `usbhostfs.log` | `usbhostfs_pc` output |
 
 `NH_PSP_PSPLINK_*/` is git-ignored and never wiped by the script, so earlier logs survive.

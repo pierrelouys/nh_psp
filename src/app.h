@@ -126,7 +126,6 @@ ImageAsync *image_async_begin(const unsigned char *data, size_t len, int max_w, 
 int image_async_poll(ImageAsync *a, uint32_t **pixels, int *w, int *h);
 const char *image_detect_type(const unsigned char *data, size_t len);
 const char *image_last_error(void);
-void image_shutdown(void);
 void image_free(uint32_t *pixels);
 
 typedef struct {
@@ -278,7 +277,7 @@ extern const unsigned int nh_ca_bundle_len;
 extern const unsigned char nh_ca_core[];       /* small core store, loaded on every connection */
 extern const unsigned int nh_ca_core_len;
 
-/* route.c: resilient IP / CA-store selection (docs/NETWORK-RESILIENCE.md). */
+/* route.c: resilient IP / CA-store selection (docs/CHANGELOG.md). */
 #define ROUTE_MAX_TRIED 8
 typedef struct {
     char ip[16];          /* pinned IP to connect to; after a system-DNS success, the IP that worked */

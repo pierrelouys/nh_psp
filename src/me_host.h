@@ -1,9 +1,7 @@
 /* Media Engine decode offload (main-CPU side + the ME worker).
  *
- * Build modes (me_host.c):
- *   NH_USE_ME=1        real PSP: custom ME core (third_party/psp-media-engine-custom-core)
- *   NH_ME_SIMULATE=1   host tests: the "ME" is a pthread, same protocol
- *   neither            stubs; everything reports "unavailable" and the CPU decodes
+ * Runs on the custom ME core (third_party/psp-media-engine-custom-core). There is no other mode:
+ * any failure to start or run the ME is fatal.
  *
  * One job runs on the ME at a time. While it runs the main CPU is free to
  * decode another image itself or to serve the network threads.

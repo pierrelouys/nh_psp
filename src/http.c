@@ -240,7 +240,7 @@ static void clear_info(HttpInfo *i) {
  * decided in route.c: learned IP, pinned IP, DNS-over-HTTPS, then the PSP's own
  * DNS, with a small core CA store and a full-bundle retry. The IP is only a
  * routing hint; TLS still verifies the real hostname, and verification is never
- * disabled. See docs/NETWORK-RESILIENCE.md. */
+ * disabled. See docs/CHANGELOG.md. */
 static int g_prefer_fallback;          /* a pinned-IP route has worked this session */
 static CURLcode g_last_rc;
 static char g_last_err[CURL_ERROR_SIZE];
@@ -369,7 +369,7 @@ int http_cancel_xferinfo_flag(void *cp, curl_off_t dt, curl_off_t dn, curl_off_t
 
 /* Black-hole tracking: requests that never even completed the TCP handshake,
  * in a row, on the main-thread path. Logged so the next nhpsp.log shows whether
- * the stack is wedged (see docs/CANCEL-AND-NET-RECOVERY.md). */
+ * the stack is wedged (see docs/CHANGELOG.md). */
 static int g_blackholes;
 
 static unsigned int g_last_ok_ms;

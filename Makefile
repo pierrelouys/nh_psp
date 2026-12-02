@@ -17,7 +17,7 @@ NH_LOG_DEFAULT ?= 1
 
 INCDIR = src
 CFLAGS = -O2 -G0 -Wall -Wextra -std=c99 -fno-strict-aliasing -fno-builtin-malloc -fno-builtin-realloc -fno-builtin-free -MMD -MP -DNH_LOG_DEFAULT=$(NH_LOG_DEFAULT)
-LIBS = -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -ljpeg -lpng -lgif -lz -lm -lpspgu -lpspjpeg -lpsppower
+LIBS = -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -ljpeg -lpng -lgif -lz -lm -lpspgu -lpsppower
 
 ifeq ($(PSPLINK),1)
 TARGET = nhpsp-psplink
@@ -38,16 +38,12 @@ LDFLAGS += -Wl,-Map=nhpsp.map -Wl,--wrap=time -Wl,--wrap=malloc -Wl,--wrap=callo
 # Can be overridden explicitly with `make PSP_LARGE_MEMORY=0`.
 PSP_LARGE_MEMORY ?= 1
 
-# Media Engine decode offload (custom firmware only; the app falls back to the
-# CPU at runtime when the ME cannot be used). `make ME_DECODE=0` builds without it.
-ME_DECODE ?= 1
+# Media Engine decode offload. Custom firmware only; there is no build without it.
 ME_DIR = third_party/psp-media-engine-custom-core
 ME_PREFIX = third_party/me-core-install
-ifeq ($(ME_DECODE),1)
-CFLAGS += -DNH_USE_ME=1 -I$(ME_PREFIX)/include
+CFLAGS += -I$(ME_PREFIX)/include
 LDFLAGS += -L$(ME_PREFIX)/lib
 LIBS := -lme-core -lme-core-lib $(LIBS)
-endif
 
 PSPSDK = $(shell psp-config --pspsdk-path)
 
@@ -62,7 +58,6 @@ src/build_stamp.h: FORCE
 	if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 src/diag.o: src/build_stamp.h
 
-ifeq ($(ME_DECODE),1)
 # Builds the vendored Media Engine custom-core library into a private prefix (no write access to the
 # pspdev tree needed). Needs: pspdev toolchain (psp-prxgen, psp-fixup-imports, psp-build-exports), cmake, xxd.
 ME_DIR_ABS = $(abspath $(ME_DIR))
@@ -84,7 +79,6 @@ src/me_host.o: $(ME_PREFIX)/lib/libme-core.a
 # the ME headers use the plain `asm` keyword
 src/me_host.o: CFLAGS += -std=gnu99
 nhpsp.elf nhpsp-psplink.elf: $(ME_PREFIX)/lib/libme-core.a
-endif
 
 # tiny_webp.h is not stored in the repo. CI copies it in before building; for
 # local builds it is fetched on first use.

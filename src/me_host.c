@@ -3,9 +3,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(NH_USE_ME) || defined(NH_ME_SIMULATE)
-
-#ifdef NH_USE_ME
 #include "app.h"
 #include <pspkernel.h>
 #include <pspiofilemgr.h>
@@ -18,27 +15,6 @@
 #define PLAT_SYNC() asm volatile("sync" ::: "memory")
 #define PLAT_DELAY_US(us) sceKernelDelayThread(us)
 #define PLAT_NOW_MS() ((unsigned int)(sceKernelGetSystemTimeLow() / 1000u))
-#else
-#include <pthread.h>
-#include <stdio.h>
-#include <time.h>
-#include <unistd.h>
-#define nh_diag(...) do { if (getenv("DIAG")) { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } while (0)
-#define nh_fatal(...) do { fprintf(stderr, "FATAL: "); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); abort(); } while (0)
-#define PLAT_UC(p) ((volatile void *)(p))
-#define PLAT_WB(p, n) ((void)(p), (void)(n))
-#define PLAT_WBINV(p, n) ((void)(p), (void)(n))
-#define PLAT_INV(p, n) ((void)(p), (void)(n))
-#define PLAT_WBINV_ALL() ((void)0)
-#define PLAT_SYNC() __sync_synchronize()
-#define PLAT_DELAY_US(us) usleep(us)
-static unsigned int plat_now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (unsigned int)(t.tv_sec * 1000 + t.tv_nsec / 1000000);
-}
-#define PLAT_NOW_MS() plat_now_ms()
-#endif
 
 #define ME_MAGIC 0xC0DEC0DEu
 
@@ -57,7 +33,6 @@ static volatile MeMbox *g_mbox;      /* uncached alias; read once by the ME at s
 
 /* ----------------------------------------------------------------- ME side */
 
-#ifdef NH_USE_ME
 __attribute__((noinline, aligned(4)))
 void meLibOnProcess(void) {
     volatile MeMbox *mb;
@@ -78,26 +53,6 @@ void meLibOnProcess(void) {
         meLibDelayPipeline();
     }
 }
-#else
-static void *sim_worker(void *arg) {
-    (void)arg;
-    g_mbox->magic = ME_MAGIC;
-    for (;;) {
-        if (g_mbox->cmd == 1) {
-            const char *slow = getenv("ME_SIM_DELAY_MS");
-            if (slow) usleep((useconds_t)atoi(slow) * 1000u);
-            if (getenv("ME_SIM_HANG")) { for (;;) usleep(100000); }
-            mecodec_run((MeJobDesc *)&g_mbox->job);
-            PLAT_SYNC();
-            g_mbox->done = g_mbox->done + 1;
-            PLAT_SYNC();
-            g_mbox->cmd = 0;
-        }
-        usleep(200);
-    }
-    return NULL;
-}
-#endif
 
 /* --------------------------------------------------------------- host side */
 
@@ -126,7 +81,6 @@ int me_start(void) {
     PLAT_WBINV(&g_mbox_store, sizeof(g_mbox_store));
     g_mbox = (volatile MeMbox *)PLAT_UC(&g_mbox_store);
     memset((void *)g_mbox, 0, sizeof(g_mbox_store));
-#ifdef NH_USE_ME
     nh_diag("ME: init begin (extract kcall.prx, load it into the kernel partition, reset the ME)");
     {
         int rc = meLibDefaultInit();
@@ -136,13 +90,6 @@ int me_start(void) {
         if (rc != ME_CORE_T2_IMG_TABLE && rc != ME_CORE_IMG_TABLE)
             nh_fatal("ME: unsupported ME image table %d", rc);
     }
-#else
-    {
-        pthread_t th;
-        if (pthread_create(&th, NULL, sim_worker, NULL) != 0) nh_fatal("ME: could not start the simulated worker");
-        pthread_detach(th);
-    }
-#endif
     t0 = PLAT_NOW_MS();
     while (g_mbox->magic != ME_MAGIC) {
         if (PLAT_NOW_MS() - t0 > 1500u)
@@ -235,9 +182,6 @@ MeTicket *me_job_begin(const MeProbe *probe, const unsigned char *data, size_t l
         unsigned long long mpx = ((unsigned long long)probe->w * (unsigned long long)probe->h) / 1000000ull;
         t->timeout_ms = 12000u + (unsigned int)(mpx * 6000ull);
     }
-#ifdef NH_ME_SIMULATE
-    if (getenv("ME_SIM_TIMEOUT_MS")) t->timeout_ms = (unsigned int)atoi(getenv("ME_SIM_TIMEOUT_MS"));
-#endif
     PLAT_SYNC();
     g_mbox->cmd = 1;
     PLAT_SYNC();
@@ -272,23 +216,3 @@ int me_job_poll(MeTicket *t, uint32_t **pixels, const char **err) {
     if (err) *err = NULL;
     return 1;
 }
-
-#else  /* ---- stubs: no Media Engine in this build ---- */
-
-int me_start(void) { return 0; }
-int me_active(void) { return 0; }
-int me_busy(void) { return 0; }
-const char *me_begin_oom_text(void) { return NULL; }
-void me_shutdown(void) {}
-unsigned int me_last_job_ms(void) { return 0; }
-MeTicket *me_job_begin(const MeProbe *probe, const unsigned char *data, size_t len, int tw, int th, int opt) {
-    (void)probe; (void)data; (void)len; (void)tw; (void)th; (void)opt;
-    return NULL;
-}
-int me_job_poll(MeTicket *t, uint32_t **pixels, const char **err) {
-    (void)t; (void)pixels;
-    if (err) *err = "ME unavailable";
-    return -1;
-}
-
-#endif

@@ -3,8 +3,8 @@
 # serves NH_PSP_PSPLINK_YYYYMMDD as host0:/ and pspsh issues `ldstart host0:/nhpsp.prx`.
 # The app writes cacert.pem, nhpsp.log and cache/ next to the PRX (src/paths.c).
 #
-#   tools/psplink/run.sh               launch, follow nhpsp.log
-#   tools/psplink/run.sh --build-only  stage only (no launch)
+#   bash tools/psplink/run.sh              launch, follow nhpsp.log
+#   bash tools/psplink/run.sh --build-only  stage only (no launch)
 #   PSPLINK_PORT=10000  USBHOSTFS_SUDO=auto|0|1  (environment overrides)
 set -euo pipefail
 
@@ -59,8 +59,8 @@ if [[ "${NH_SKIP_BUILD:-0}" != 1 ]]; then
 fi
 # build.sh stages one dated folder, NH_PSP_PSPLINK_YYYYMMDD, at the repo root.
 HOST_DIR="$(ls -d "$ROOT"/NH_PSP_PSPLINK_[0-9]* 2>/dev/null | sort | tail -n 1)"
-[[ -n "$HOST_DIR" ]] || die "No PSPLink folder found. Run ./build.sh psplink."
-[[ -s "$HOST_DIR/$APP.prx" ]] || die "$HOST_DIR/$APP.prx is missing. Run ./build.sh psplink."
+[[ -n "$HOST_DIR" ]] || die "No PSPLink folder found. Run bash build.sh psplink."
+[[ -s "$HOST_DIR/$APP.prx" ]] || die "$HOST_DIR/$APP.prx is missing. Run bash build.sh psplink."
 APP_LOG="$HOST_DIR/nhpsp.log"
 
 say "Staged $HOST_DIR:"
